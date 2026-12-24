@@ -1,0 +1,113 @@
+# Rendered bởi entrypoint nginx (envsubst): ${API_UPSTREAM} ${MINIO_UPSTREAM} ${MINIO_BUCKET} ${CLIENT_MAX_BODY_SIZE}
+
+upstream music_api {
+    server ${API_UPSTREAM};
+    keepalive 16;
+}
+
+upstream music_media {
+    server ${MINIO_UPSTREAM};
+    keepalive 16;
+}
+
+server {
+    listen 80 default_server;
+    server_name _;
+    server_tokens off;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Upload nhạc (UPLOAD_MAX_AUDIO_MB) đi qua /api
+    client_max_body_size ${CLIENT_MAX_BODY_SIZE};
+
+    gzip on;
+    gzip_vary on;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_proxied any;
+    gzip_types text/plain text/css application/javascript application/json image/svg+xml font/ttf application/vnd.ms-fontobject;
+
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok";
+    }
+
+    # ---------- REST API ----------
+    location /api/ {
+        proxy_pass http://music_api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_request_buffering off;   # stream file upload thẳng tới API
+        proxy_read_timeout 480s;
+        proxy_send_timeout 480s;
+    }
+
+    # ---------- Socket.IO Realtime (Listening Party) ----------
+    location /socket.io/ {
+        proxy_pass http://music_api;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+    }
+
+    # ---------- Media: /media/<key> → MinIO bucket (public read, hỗ trợ Range → 206) ----------
+    location /media/ {
+        limit_except GET HEAD { deny all; }
+        proxy_pass http://music_media/${MINIO_BUCKET}/;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host ${MINIO_UPSTREAM};
+        proxy_set_header Range $http_range;
+        proxy_set_header If-Range $http_if_range;
+        proxy_set_header Authorization "";
+        proxy_buffering off;            # stream audio, không đệm cả file
+        proxy_hide_header Set-Cookie;
+        proxy_hide_header x-amz-request-id;
+        proxy_hide_header x-amz-id-2;
+        proxy_hide_header Server;
+        add_header X-Content-Type-Options "nosniff" always;
+        # File do người dùng upload phục vụ cùng origin với app → sandbox hoàn toàn (không chạy script khi mở trực tiếp)
+        add_header Content-Security-Policy "default-src 'none'; img-src 'self'; media-src 'self'; sandbox" always;
+        expires 30d;
+    }
+
+    # ---------- Static: asset có hash → cache vĩnh viễn ----------
+    location /assets/ {
+        try_files $uri =404;
+        access_log off;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        include /etc/nginx/snippets/security-headers.conf;
+    }
+
+    location /tinymce/ {
+        try_files $uri =404;
+        access_log off;
+        add_header Cache-Control "public, max-age=604800" always;
+        include /etc/nginx/snippets/security-headers.conf;
+    }
+
+    location /images/ {
+        try_files $uri =404;
+        add_header Cache-Control "public, max-age=86400" always;
+        include /etc/nginx/snippets/security-headers.conf;
+    }
+
+    # ---------- SPA fallback: index.html luôn được kiểm tra lại để nhận bản deploy mới ----------
+    location / {
+        try_files $uri $uri/ /index.html;
+        add_header Cache-Control "no-cache" always;
+        include /etc/nginx/snippets/security-headers.conf;
+    }
+}

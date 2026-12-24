@@ -1,0 +1,550 @@
+/* ============================================================================
+   ENTERPRISE SAAS ADMIN PORTAL STYLES (Dark & Light Theme Support)
+   ============================================================================ */
+
+.admin-shell {
+    min-height: 100vh;
+    display: flex;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+}
+
+/* ---------- Sidebar ---------- */
+.ad-sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 256px;
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    z-index: var(--z-sidebar);
+    transition: width 220ms var(--ease);
+    overflow-y: auto;
+}
+
+.ad-sidebar.is-collapsed {
+    width: 72px;
+}
+
+.ad-sidebar__brand {
+    height: 60px;
+    padding: 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+}
+
+.ad-sidebar__logo {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--text-primary);
+    font-weight: 800;
+    font-size: 15px;
+    letter-spacing: -0.01em;
+    text-decoration: none;
+    overflow: hidden;
+    white-space: nowrap;
+}
+
+.ad-sidebar__logo-mark {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    background: var(--accent);
+    color: var(--text-inverse);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    flex-shrink: 0;
+}
+
+.ad-sidebar.is-collapsed .ad-sidebar__logo-text,
+.ad-sidebar.is-collapsed .ad-nav-group__label,
+.ad-sidebar.is-collapsed .ad-nav-link span {
+    display: none;
+}
+
+.ad-sidebar__nav {
+    padding: 14px 10px;
+    flex: 1;
+}
+
+.ad-nav-group {
+    margin-bottom: 16px;
+}
+
+.ad-nav-group__label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-muted);
+    padding: 0 10px 6px;
+}
+
+.ad-nav-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.ad-nav-link {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    font-size: 13.5px;
+    font-weight: 500;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.ad-nav-link i {
+    width: 18px;
+    text-align: center;
+    font-size: 14px;
+    flex-shrink: 0;
+}
+
+.ad-sidebar.is-collapsed .ad-nav-link {
+    justify-content: center;
+    padding: 10px;
+}
+
+.ad-nav-link:hover {
+    background: var(--bg-muted);
+    color: var(--text-primary);
+}
+
+.ad-nav-link.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+}
+
+.ad-sidebar__foot {
+    padding: 12px 10px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+/* ---------- Workspace & Topbar ---------- */
+.ad-workspace {
+    flex: 1;
+    margin-left: 256px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    transition: margin-left 220ms var(--ease);
+}
+
+.admin-shell.is-collapsed .ad-workspace {
+    margin-left: 72px;
+}
+
+.ad-topbar {
+    position: sticky;
+    top: 0;
+    height: 60px;
+    z-index: var(--z-topbar);
+    background: var(--bg-glass);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border-bottom: 1px solid var(--border-subtle);
+    padding: 0 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+}
+
+.ad-topbar__left,
+.ad-topbar__right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.ad-main {
+    flex: 1;
+    padding: 24px 28px 40px;
+    max-width: 1440px;
+    width: 100%;
+    margin: 0 auto;
+}
+
+.ad-main h1 {
+    font-size: 24px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: var(--text-primary);
+}
+
+/* ---------- Bootstrap Surface & Table Modernization inside Admin ---------- */
+.admin-shell .card,
+.admin-auth-shell .card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-sm);
+    color: var(--text-primary);
+}
+
+.admin-shell .card-header {
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border-subtle);
+    font-weight: 700;
+    color: var(--text-primary);
+    padding: 12px 18px;
+}
+
+.admin-shell .card-footer {
+    background: var(--bg-elevated);
+    border-top: 1px solid var(--border-subtle);
+}
+
+.admin-shell .table {
+    color: var(--text-primary);
+    margin-bottom: 0;
+}
+
+.admin-shell .table thead th {
+    border-top: none;
+    border-bottom: 1px solid var(--border-default);
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-secondary);
+    background: var(--bg-elevated);
+    padding: 11px 14px;
+    white-space: nowrap;
+}
+
+.admin-shell .table td {
+    border-color: var(--border-subtle);
+    vertical-align: middle;
+    padding: 11px 14px;
+    font-size: 14px;
+}
+
+.admin-shell .table-hover tbody tr:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+}
+
+.admin-shell .table-bordered,
+.admin-shell .table-bordered td,
+.admin-shell .table-bordered th {
+    border-color: var(--border-subtle);
+}
+
+.admin-shell .form-control,
+.admin-shell select,
+.admin-shell textarea,
+.admin-auth-shell .form-control {
+    background-color: var(--bg-input);
+    border: 1px solid var(--border-default);
+    color: var(--text-primary);
+    border-radius: var(--radius-sm);
+}
+
+.admin-shell .form-control:focus,
+.admin-auth-shell .form-control:focus {
+    background-color: var(--bg-input);
+    color: var(--text-primary);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.admin-shell .form-control:disabled,
+.admin-shell .form-control[readonly] {
+    background-color: var(--bg-muted);
+    color: var(--text-secondary);
+}
+
+.admin-shell .bg-light,
+.admin-shell .lrc-toolbar {
+    background: var(--bg-elevated) !important;
+    border-color: var(--border-default) !important;
+}
+
+.admin-shell .border,
+.admin-shell .border-top,
+.admin-shell .border-bottom {
+    border-color: var(--border-subtle) !important;
+}
+
+.admin-shell .text-muted {
+    color: var(--text-secondary) !important;
+}
+
+.admin-shell .text-dark {
+    color: var(--text-primary) !important;
+}
+
+.admin-shell .list-group-item {
+    background: transparent;
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
+}
+
+.admin-shell .page-link {
+    background: var(--bg-surface);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+}
+
+.admin-shell .page-item.active .page-link {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--text-inverse);
+}
+
+.admin-shell .page-item.disabled .page-link {
+    background: var(--bg-muted);
+    color: var(--text-muted);
+}
+
+.admin-shell .btn-primary,
+.admin-auth-shell .btn-primary {
+    background-color: var(--accent);
+    border-color: var(--accent);
+    color: var(--text-inverse);
+    font-weight: 600;
+}
+
+.admin-shell .btn-primary:hover,
+.admin-auth-shell .btn-primary:hover {
+    background-color: var(--accent-hover);
+    border-color: var(--accent-hover);
+    color: var(--text-inverse);
+}
+
+.admin-shell .btn-outline-primary {
+    color: var(--accent);
+    border-color: var(--accent-border);
+}
+
+.admin-shell .btn-outline-primary:hover {
+    background-color: var(--accent);
+    border-color: var(--accent);
+    color: var(--text-inverse);
+}
+
+.admin-shell .badge-success {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid var(--accent-border);
+    padding: 5px 10px;
+    border-radius: var(--radius-pill);
+    font-weight: 600;
+}
+
+.admin-shell .badge-danger {
+    background: var(--rose-soft);
+    color: var(--rose);
+    border: 1px solid rgba(244, 63, 94, 0.3);
+    padding: 5px 10px;
+    border-radius: var(--radius-pill);
+    font-weight: 600;
+}
+
+/* ---------- KPI Stat Cards & Dashboard Chart ---------- */
+.ad-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 16px;
+    margin-bottom: 24px;
+}
+
+.ad-kpi-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 18px 20px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-sm);
+    text-decoration: none;
+    color: var(--text-primary);
+    transition: border-color var(--dur-fast) ease, transform var(--dur-fast) ease;
+}
+
+.ad-kpi-card:hover {
+    border-color: var(--accent-border);
+    transform: translateY(-2px);
+    color: var(--text-primary);
+}
+
+.ad-kpi-card__label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 6px;
+}
+
+.ad-kpi-card__value {
+    font-size: 28px;
+    font-weight: 800;
+    line-height: 1.1;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-primary);
+}
+
+.ad-kpi-card__icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 18px;
+    flex-shrink: 0;
+}
+
+/* ---------- Admin Auth Screen ---------- */
+.admin-auth-shell {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: radial-gradient(circle at 20% 20%, var(--accent-soft), transparent 45%), var(--bg-canvas);
+}
+
+.admin-auth-card {
+    width: 100%;
+    max-width: 420px;
+    padding: 32px;
+    border-radius: var(--radius-xl);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    box-shadow: var(--shadow-lg);
+}
+
+/* ---------- Admin LRC Tap-to-Sync Studio Modal ---------- */
+.lrc-studio-modal {
+    max-width: 840px;
+    max-height: 90vh;
+    display: flex;
+    flex-direction: column;
+}
+
+.lrc-studio-modal .card-body {
+    overflow-y: auto;
+}
+
+.lrc-studio__list {
+    max-height: 360px;
+    overflow-y: auto;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+}
+
+.lrc-studio__row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    cursor: pointer;
+    font-size: 14px;
+    color: var(--text-primary);
+    transition: background-color 120ms ease;
+}
+
+.lrc-studio__row:last-child {
+    border-bottom: none;
+}
+
+.lrc-studio__row:hover {
+    background: var(--bg-muted);
+}
+
+.lrc-studio__row.is-active {
+    background: var(--accent-soft);
+    border-left: 3px solid var(--accent);
+    font-weight: 600;
+}
+
+.lrc-studio__row.is-flagged {
+    background: var(--amber-soft);
+    border-left: 3px solid var(--amber);
+}
+
+.lrc-studio__row.is-flagged.is-active {
+    background: var(--accent-soft);
+    border-left: 3px solid var(--accent);
+}
+
+.lrc-studio__row.is-stamped .lrc-studio__ts {
+    color: var(--accent);
+    font-weight: 700;
+}
+
+.lrc-studio__idx {
+    font-size: 12px;
+    color: var(--text-muted);
+    min-width: 28px;
+}
+
+.lrc-studio__ts {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-muted);
+    min-width: 84px;
+}
+
+.lrc-studio__text {
+    flex: 1;
+    word-break: break-word;
+}
+
+.lrc-studio__row-actions {
+    display: flex;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.account-detail-container {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+    padding: 24px;
+}
+
+@media (max-width: 991.98px) {
+    .ad-sidebar {
+        transform: translateX(-100%);
+    }
+
+    .ad-sidebar.is-mobile-open {
+        transform: translateX(0);
+    }
+
+    .ad-workspace,
+    .admin-shell.is-collapsed .ad-workspace {
+        margin-left: 0;
+    }
+
+    .ad-main {
+        padding: 16px;
+    }
+}

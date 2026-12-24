@@ -1,0 +1,14 @@
+# ============================================================
+# Override cho phát triển trên máy (npm run dev chạy API + Vite ngoài Docker):
+#   npm run infra:up   → chỉ chạy mongo + minio và mở cổng ra localhost
+# ============================================================
+services:
+  mongo:
+    ports:
+      - "127.0.0.1:${MONGO_PORT:-27017}:27017"
+
+  minio:
+    environment:
+      MINIO_API_CORS_ALLOW_ORIGIN: "*"
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"

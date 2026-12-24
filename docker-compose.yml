@@ -1,0 +1,137 @@
+name: music-app
+
+# ============================================================
+# Full stack: nginx (web) → api (Express) → mongo + minio + lrc-worker (Whisper AI)
+#   1) npm run docker:init      (tạo .env với secret ngẫu nhiên)
+#   2) docker compose up -d --build
+#   3) mở http://localhost:8080  (admin: /admin, tài khoản = BOOTSTRAP_ADMIN_* trong .env)
+# ============================================================
+
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    # Không publish port ra host (chỉ mạng nội bộ). Dùng docker-compose.dev.yml khi cần truy cập từ máy.
+
+  # Object storage tương thích S3. `minio/minio` đã bị gỡ khỏi Docker Hub →
+  # dùng pgsty/silo (fork MinIO drop-in: cùng S3 API, biến MINIO_*, cấu trúc /data). Đổi bằng MINIO_IMAGE.
+  minio:
+    image: ${MINIO_IMAGE:-pgsty/silo:latest}
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-musicapp}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Thiếu MINIO_ROOT_PASSWORD trong .env (chạy npm run docker:init)}
+    volumes:
+      - minio_data:/data   # named volume: không mất file khi restart/rebuild
+    ports:
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"   # Web Console chỉ mở trên máy host
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    image: music-app-api:latest
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      MONGO_URL: mongodb://mongo:27017/${MONGO_DB:-music-app}
+      SESSION_SECRET: ${SESSION_SECRET:?Thiếu SESSION_SECRET trong .env (chạy npm run docker:init)}
+      CLIENT_URL: ${PUBLIC_URL:-http://localhost:8080}
+      TRUST_PROXY: "1"
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_REGION: us-east-1
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-musicapp}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET: ${MINIO_BUCKET:-music-app}
+      # Trình duyệt tải media qua nginx cùng origin → không lộ cổng MinIO, không CORS
+      MINIO_PUBLIC_URL: /media
+      UPLOAD_MAX_IMAGE_MB: ${UPLOAD_MAX_IMAGE_MB:-5}
+      UPLOAD_MAX_AUDIO_MB: ${UPLOAD_MAX_AUDIO_MB:-50}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      BOOTSTRAP_SITE_NAME: ${BOOTSTRAP_SITE_NAME:-Music App}
+      SUPER_ADMIN_EMAILS: ${SUPER_ADMIN_EMAILS:-}
+      EMAIL_USER: ${EMAIL_USER:-}
+      EMAIL_PASS: ${EMAIL_PASS:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      LRC_WORKER_URL: http://lrc-worker:8000
+    depends_on:
+      mongo:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      lrc-worker:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/v1/health/ready >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+
+  # AI Local tạo LRC đồng bộ lời bài hát (faster-whisper CUDA GPU tự fallback CPU, tự tải model vào whisper_cache)
+  lrc-worker:
+    build:
+      context: .
+      dockerfile: docker/lrc-worker.Dockerfile
+    image: music-app-lrc-worker:latest
+    restart: unless-stopped
+    environment:
+      WHISPER_MODEL: ${WHISPER_MODEL:-large-v3-turbo}
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-auto}
+      WHISPER_CPU_THREADS: ${WHISPER_CPU_THREADS:-4}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    volumes:
+      - whisper_cache:/root/.cache
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+    image: music-app-web:latest
+    restart: unless-stopped
+    environment:
+      API_UPSTREAM: api:3000
+      MINIO_UPSTREAM: minio:9000
+      MINIO_BUCKET: ${MINIO_BUCKET:-music-app}
+      CLIENT_MAX_BODY_SIZE: ${CLIENT_MAX_BODY_SIZE:-60m}
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  mongo_data:
+  minio_data:
+  whisper_cache:
