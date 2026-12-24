@@ -1,0 +1,27 @@
+# ---------- Git / editor ----------
+.git
+.gitignore
+**/.vscode
+**/.idea
+**/*.log
+**/.DS_Store
+**/Thumbs.db
+
+# ---------- Dependencies & build output (cài/ build lại trong image) ----------
+**/node_modules
+**/dist
+**/__pycache__
+lrc-worker/.venv
+client/public/tinymce
+
+# ---------- Secrets ----------
+**/.env
+**/.env.*
+!**/.env.example
+
+# ---------- Không cần trong image production ----------
+server/tests
+e2e
+docs
+*.md
+docker-compose*.yml

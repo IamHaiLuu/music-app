@@ -1,0 +1,36 @@
+{
+  "name": "music-app-client",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit -p tsconfig.json && vite build",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "preview": "vite preview",
+    "copy:tinymce": "node scripts/copy-tinymce.mjs",
+    "postinstall": "node scripts/copy-tinymce.mjs"
+  },
+  "dependencies": {
+    "@fontsource/be-vietnam-pro": "^5.3.1",
+    "@fortawesome/fontawesome-free": "^6.5.1",
+    "@tinymce/tinymce-react": "^6.3.1",
+    "axios": "^1.23.0",
+    "bootstrap": "^4.6.2",
+    "dompurify": "^3.5.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.8",
+    "socket.io-client": "^4.8.4",
+    "tinymce": "^7.9.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "postcss-prefix-selector": "^2.3.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5"
+  }
+}

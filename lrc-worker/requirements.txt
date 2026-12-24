@@ -1,0 +1,9 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+numpy>=1.26.0,<2.0
+soundfile>=0.12.1
+requests>=2.32.0
+openai-whisper>=20240930
+stable-ts>=2.17.5
+demucs==4.0.1
