@@ -3,6 +3,11 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import type { CommentDTO } from '@shared/types/api';
 import { authService, musicService } from '../../services/music.service';
 import { errorMessage } from '../../services/http';
+import {
+    ensureGoogleGsiInitialized,
+    loadGoogleGsi,
+    setGoogleCredentialHandler,
+} from '../../helpers/googleGsi';
 import { useFetch } from '../../hooks/useFetch';
 import { usePageTitle } from '../../hooks/usePageTitle';
 import { useAuth } from '../../contexts/AuthContext';
@@ -498,9 +503,9 @@ export function SongDetailPage() {
 
                                     <ShareAtTimeButton isCurrent={isCurrent} onShare={(t) => void onShare(t)} />
 
-                                    {data.song.allowDownload && data.song.audio && (
+                                    {data.song.allowDownload && (data.song.downloadUrl || data.song.audio) && (
                                         <a
-                                            href={data.song.audio}
+                                            href={data.song.downloadUrl || data.song.audio}
                                             download={`${data.song.slug}.mp3`}
                                             className="pro-btn pro-btn--secondary pro-btn--sm"
                                         >
@@ -759,6 +764,12 @@ function UserInfoInner() {
     } = useFetch(() => authService.sessions(), []);
     const [revokingId, setRevokingId] = useState<string | null>(null);
     const [revokingOthers, setRevokingOthers] = useState(false);
+    const [googleClientId, setGoogleClientId] = useState('');
+    const [googleLinkPw, setGoogleLinkPw] = useState('');
+    const [linkingGoogle, setLinkingGoogle] = useState(false);
+    const googleLinkPwRef = useRef('');
+    googleLinkPwRef.current = googleLinkPw;
+    const googleLinkBtnRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
         if (user) {
@@ -766,6 +777,72 @@ function UserInfoInner() {
             setPhone(user.phone || '');
         }
     }, [user]);
+
+    useEffect(() => {
+        let cancelled = false;
+        authService
+            .config()
+            .then((r) => {
+                if (!cancelled && r.data?.googleClientId) setGoogleClientId(r.data.googleClientId);
+            })
+            .catch(() => undefined);
+        return () => {
+            cancelled = true;
+        };
+    }, []);
+
+    const latestLinkRef = useRef({ toast, refresh });
+    useEffect(() => {
+        latestLinkRef.current = { toast, refresh };
+    });
+
+    const isGoogleLinked = !!user?.googleLinked;
+    useEffect(() => {
+        if (!googleClientId || isGoogleLinked) return;
+        let cancelled = false;
+
+        setGoogleCredentialHandler(async (credential: string) => {
+            const { toast: t, refresh: ref } = latestLinkRef.current;
+            const currentPassword = googleLinkPwRef.current;
+            if (!currentPassword) {
+                t.error('Vui lòng nhập mật khẩu hiện tại trước khi bấm nút liên kết Google.');
+                return;
+            }
+            setLinkingGoogle(true);
+            try {
+                await authService.linkGoogle(credential, currentPassword);
+                setGoogleLinkPw('');
+                await ref();
+                t.success('Đã liên kết tài khoản Google thành công');
+            } catch (err) {
+                t.error(errorMessage(err));
+            } finally {
+                setLinkingGoogle(false);
+            }
+        });
+
+        loadGoogleGsi()
+            .then(() => {
+                const container = googleLinkBtnRef.current;
+                if (cancelled || !container) return;
+                const gsi = ensureGoogleGsiInitialized(googleClientId);
+                if (!gsi) return;
+                container.innerHTML = '';
+                gsi.renderButton(container, {
+                    theme: 'outline',
+                    size: 'medium',
+                    width: 280,
+                    text: 'continue_with',
+                    locale: 'vi',
+                });
+            })
+            .catch(() => undefined);
+
+        return () => {
+            cancelled = true;
+            setGoogleCredentialHandler(null);
+        };
+    }, [googleClientId, isGoogleLinked]);
 
     if (!user) return null;
 
@@ -982,6 +1059,47 @@ function UserInfoInner() {
                             </form>
                         </div>
                     </div>
+
+                    {(googleClientId || user.googleLinked) && (
+                        <div className="card shadow-sm border-0 mb-3">
+                            <div className="card-header bg-light py-3 d-flex justify-content-between align-items-center">
+                                <h5 className="mb-0">
+                                    <i className="fa-brands fa-google mr-2 text-danger" />
+                                    Liên kết Google
+                                </h5>
+                                {user.googleLinked && <span className="badge badge-success">Đã liên kết</span>}
+                            </div>
+                            <div className="card-body p-4">
+                                {user.googleLinked ? (
+                                    <p className="small text-muted mb-0">
+                                        Tài khoản của bạn đã liên kết với Google. Các lần đăng nhập sau sẽ xác thực trực tiếp qua định danh Google cố định.
+                                    </p>
+                                ) : (
+                                    <>
+                                        <p className="small text-muted mb-2">
+                                            Nhập mật khẩu hiện tại để xác nhận quyền sở hữu tài khoản, sau đó chọn tài khoản Google muốn liên kết:
+                                        </p>
+                                        <div className="form-group mb-3">
+                                            <label htmlFor="googleLinkCurrentPw" className="small">
+                                                Mật khẩu hiện tại
+                                            </label>
+                                            <input
+                                                id="googleLinkCurrentPw"
+                                                type="password"
+                                                className="form-control form-control-sm"
+                                                placeholder="Nhập mật khẩu hiện tại..."
+                                                value={googleLinkPw}
+                                                disabled={linkingGoogle}
+                                                onChange={(e) => setGoogleLinkPw(e.target.value)}
+                                            />
+                                        </div>
+                                        <div ref={googleLinkBtnRef} />
+                                        {linkingGoogle && <div className="small text-primary mt-2">Đang xác thực và liên kết...</div>}
+                                    </>
+                                )}
+                            </div>
+                        </div>
+                    )}
 
                     <div className="d-flex flex-wrap">
                         <Link to="/playlists" className="btn btn-outline-primary mr-2 mb-2">

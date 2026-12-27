@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { io, type Socket } from 'socket.io-client';
-import type { PartyChatMessage, PartyRoomState, PartyTrack, SongWithSinger } from '@shared/types/api';
+import type { PartyChatMessage, PartyPlaybackSync, PartyRoomState, PartyTrack, SongWithSinger } from '@shared/types/api';
 import { musicService } from '../../services/music.service';
 import { useAuth } from '../../contexts/AuthContext';
 import { usePlayer, formatTime } from '../../contexts/PlayerContext';
@@ -133,6 +133,23 @@ export function PartyPage() {
         s.on('party:state', (nextState: PartyRoomState) => {
             if (!nextState || nextState.code !== roomCodeRef.current) return;
             applyRoom(nextState);
+        });
+        s.on('party:playback', (patch: PartyPlaybackSync) => {
+            if (!patch || patch.code !== roomCodeRef.current) return;
+            if (syncPointRef.current.updatedAt !== patch.updatedAt) {
+                syncPointRef.current = { updatedAt: patch.updatedAt, receivedAt: Date.now() };
+            }
+            setRoom((prev) =>
+                prev && prev.code === patch.code
+                    ? {
+                          ...prev,
+                          currentIndex: patch.currentIndex,
+                          isPlaying: patch.isPlaying,
+                          position: patch.position,
+                          updatedAt: patch.updatedAt,
+                      }
+                    : prev
+            );
         });
         s.on('party:chat', (msg: PartyChatMessage & { code?: string }) => {
             const code = roomCodeRef.current;

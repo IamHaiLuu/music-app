@@ -1,0 +1,20 @@
+# ============================================================
+# Override bật NVIDIA CUDA GPU cho lrc-worker (máy có NVIDIA Container Toolkit):
+#   npm run docker:up:gpu
+#   hoặc: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+# ============================================================
+services:
+  lrc-worker:
+    build:
+      args:
+        PYTORCH_INDEX_URL: https://download.pytorch.org/whl/cu124
+    image: music-app-lrc-worker:gpu
+    environment:
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-auto}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${NVIDIA_GPU_COUNT:-1}
+              capabilities: [gpu]

@@ -16,6 +16,7 @@
     "env:init": "node scripts/init-env.mjs",
     "docker:init": "node scripts/init-env.mjs",
     "docker:up": "docker compose up -d --build",
+    "docker:up:gpu": "docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build",
     "docker:down": "docker compose down",
     "docker:logs": "docker compose logs -f --tail=100 api web",
     "docker:ps": "docker compose ps",

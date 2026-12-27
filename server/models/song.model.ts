@@ -41,6 +41,11 @@ const songSchema = new mongoose.Schema(
         // [MinIO] object key (optional, bổ sung – không thay thế field cũ)
         coverKey: String,
         audioKey: String,
+        // Phiên bản file âm thanh (tăng mỗi khi thay audio để chống ghi đè waveform/karaoke/LRC của bản cũ)
+        audioVersion: {
+            type: Number,
+            default: 1,
+        },
         // [Waveform & Karaoke] optional fields
         waveformPeaks: {
             type: [Number],

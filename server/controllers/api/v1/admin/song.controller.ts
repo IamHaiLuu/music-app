@@ -12,6 +12,7 @@ import { extractAudioMetadata } from '../../../../helpers/audioMetadata';
 import { parseStringList } from '../../../../helpers/validation';
 import { logAudit } from '../../../../helpers/audit';
 import { deleteMedia, getObjectBuffer, keyFromUrl, uploadObject } from '../../../../services/minio.service';
+import { decorateSongMedia } from '../../../../services/mediaAccess.service';
 import {
     extractWaveformWithWorker,
     generateKaraokeWithWorker,
@@ -46,7 +47,46 @@ const base = createCatalogHandlers<SongMediaDoc>({
     label: 'bài hát',
     mediaRefs: songMediaRefs,
 });
-export const detail = base.detail;
+
+const normalizeAudioVersion = (raw: unknown): number =>
+    typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 1;
+
+const buildAudioVersionFilter = (song: {
+    _id: unknown;
+    audioKey?: string | null;
+    audio?: string | null;
+    audioVersion?: number | null;
+}): Record<string, unknown> => {
+    const expectedVersion = normalizeAudioVersion(song.audioVersion);
+    const filter: Record<string, unknown> = {
+        _id: song._id,
+        deleted: false,
+        audioKey: song.audioKey ?? null,
+        audio: song.audio,
+    };
+    if (expectedVersion === 1) {
+        filter.$or = [{ audioVersion: 1 }, { audioVersion: { $exists: false } }, { audioVersion: null }];
+    } else {
+        filter.audioVersion = expectedVersion;
+    }
+    return filter;
+};
+
+const createRequestAbortSignal = (res: Response): { signal: AbortSignal; cleanup: () => void } => {
+    const ac = new AbortController();
+    const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+    };
+    res.on('close', onClose);
+    return { signal: ac.signal, cleanup: () => res.off('close', onClose) };
+};
+
+// [GET] /api/v1/admin/songs/:id
+export const detail = async (req: Request, res: Response) => {
+    const doc = await Song.findOne({ _id: req.params.id, deleted: false });
+    if (!doc) throw new ApiError(404, 'Không tìm thấy bài hát');
+    ok(res, decorateSongMedia(doc, 'admin'));
+};
 
 /** [PATCH] /:id/status/:status – thông báo follower khi bài lần đầu chuyển sang active. */
 export const changeStatus = async (req: Request, res: Response) => {
@@ -109,8 +149,13 @@ const assertAlbumSinger = async (albumId: string | undefined, singerSet: string[
     }
 };
 
-/** Trích xuất waveform ở nền (không chặn request); chỉ ghi nếu audio của bài vẫn là file vừa upload. */
-const extractWaveformInBackground = (songId: unknown, audioKey: string | undefined, file?: Express.Multer.File) => {
+/** Trích xuất waveform ở nền (không chặn request); chỉ ghi nếu phiên bản audio của bài không đổi. */
+const extractWaveformInBackground = (
+    songId: unknown,
+    audioKey: string | undefined,
+    audioVersion: number,
+    file?: Express.Multer.File
+) => {
     if (!file) return;
     void (async () => {
         try {
@@ -120,7 +165,17 @@ const extractWaveformInBackground = (songId: unknown, audioKey: string | undefin
                 mimetype: file.mimetype || 'audio/mpeg',
             });
             if (!peaks) return;
-            await Song.updateOne({ _id: songId, ...(audioKey ? { audioKey } : {}) }, { waveformPeaks: peaks });
+            const filter: Record<string, unknown> = {
+                _id: songId,
+                deleted: false,
+                ...(audioKey ? { audioKey } : {}),
+            };
+            if (audioVersion === 1) {
+                filter.$or = [{ audioVersion: 1 }, { audioVersion: { $exists: false } }, { audioVersion: null }];
+            } else {
+                filter.audioVersion = audioVersion;
+            }
+            await Song.updateOne(filter, { waveformPeaks: peaks });
         } catch {
             // best-effort
         }
@@ -326,7 +381,19 @@ const htmlToPlainLines = (raw: string): string =>
         .filter(Boolean)
         .join('\n');
 
-const loadAudioForLrc = async (req: Request): Promise<{ buffer: Buffer; filename: string; mimetype: string } | null> => {
+interface LoadedAudioForLrc {
+    buffer: Buffer;
+    filename: string;
+    mimetype: string;
+    songSnapshot?: {
+        _id: unknown;
+        audioKey?: string | null;
+        audio?: string | null;
+        audioVersion?: number | null;
+    };
+}
+
+const loadAudioForLrc = async (req: Request): Promise<LoadedAudioForLrc | null> => {
     if (req.file) {
         return {
             buffer: req.file.buffer,
@@ -340,6 +407,13 @@ const loadAudioForLrc = async (req: Request): Promise<{ buffer: Buffer; filename
         const song = await Song.findOne({ _id: songId, deleted: false });
         if (!song || !song.audio) throw new ApiError(404, 'Bài hát chưa có file âm thanh');
 
+        const songSnapshot = {
+            _id: song._id,
+            audioKey: song.audioKey ?? null,
+            audio: song.audio,
+            audioVersion: normalizeAudioVersion(song.audioVersion),
+        };
+
         const key = song.audioKey || keyFromUrl(song.audio);
         if (key) {
             const obj = await getObjectBuffer(key);
@@ -347,6 +421,7 @@ const loadAudioForLrc = async (req: Request): Promise<{ buffer: Buffer; filename
                 buffer: obj.buffer,
                 mimetype: obj.contentType,
                 filename: key.split('/').pop() || 'song.mp3',
+                songSnapshot,
             };
         }
         if (/^https?:\/\//i.test(song.audio)) {
@@ -356,6 +431,7 @@ const loadAudioForLrc = async (req: Request): Promise<{ buffer: Buffer; filename
                 buffer: Buffer.from(await r.arrayBuffer()),
                 mimetype: r.headers.get('content-type') || 'audio/mpeg',
                 filename: 'song.mp3',
+                songSnapshot,
             };
         }
         throw new ApiError(400, 'Không đọc được nguồn file âm thanh để xử lý');
@@ -372,22 +448,48 @@ export const generateLrc = async (req: Request, res: Response) => {
     const plainLyrics = rawLyrics ? htmlToPlainLines(rawLyrics) : undefined;
     const language = String(req.body?.language || '').trim() || undefined;
     const model = String(req.body?.model || '').trim() || undefined;
+    const aligner = String(req.body?.aligner || '').trim() || undefined;
     const vocalEnhance = req.body?.vocalEnhance !== 'false';
 
-    const result = await generateLrcWithWorker({
-        ...audio,
-        language,
-        plainLyrics,
-        model,
-        vocalEnhance,
-    });
+    const { signal, cleanup } = createRequestAbortSignal(res);
+    let result;
+    try {
+        result = await generateLrcWithWorker({
+            buffer: audio.buffer,
+            filename: audio.filename,
+            mimetype: audio.mimetype,
+            language,
+            plainLyrics,
+            model,
+            aligner,
+            vocalEnhance,
+            signal,
+        });
+    } finally {
+        cleanup();
+    }
+
+    if (audio.songSnapshot) {
+        const stillSame = await Song.exists(buildAudioVersionFilter(audio.songSnapshot));
+        if (!stillSame) {
+            throw new ApiError(409, 'File âm thanh của bài hát đã thay đổi trong lúc tạo LRC. Vui lòng thử lại.');
+        }
+    }
+
     const source = result.mode === 'align' ? 'ai-align' : 'ai-transcribe';
+    const aligned = result.alignedLines ?? result.matchedLines ?? 0;
+    const total = result.totalLines ?? result.segments;
+    const reviewCount = result.needsReviewCount ?? result.lowConfidenceIndices?.length ?? 0;
     ok(
         res,
-        { ...result, source },
+        {
+            ...result,
+            source,
+            ...(audio.songSnapshot ? { audioVersion: audio.songSnapshot.audioVersion } : {}),
+        },
         result.mode === 'align'
-            ? `Đã căn giờ LRC theo lời văn bản (${result.matchedLines ?? result.segments}/${result.totalLines ?? result.segments} câu khớp trực tiếp)`
-            : `AI đã tạo LRC tự động (${result.segments} câu, ngôn ngữ: ${result.language})`
+            ? `Đã căn LRC (${result.aligner || 'ctc'}): ${aligned}/${total} câu chắc chắn${reviewCount > 0 ? `, ${reviewCount} câu cần duyệt trong Studio` : ''}`
+            : `AI đã tự chép ${result.segments} câu (ngôn ngữ: ${result.language} — chưa đối chiếu lời chuẩn, cần kiểm duyệt)`
     );
 };
 
@@ -398,6 +500,7 @@ export const autoLrc = async (req: Request, res: Response) => {
     const duration = parseInt(String(req.body?.duration || ''), 10);
     const language = String(req.body?.language || '').trim() || undefined;
     const model = String(req.body?.model || '').trim() || undefined;
+    const aligner = String(req.body?.aligner || '').trim() || undefined;
     const vocalEnhance = req.body?.vocalEnhance !== 'false';
     const useLrclib = req.body?.useLrclib !== 'false';
     const preferAi = req.body?.preferAi === 'true';
@@ -425,9 +528,11 @@ export const autoLrc = async (req: Request, res: Response) => {
                         duration: meta.duration || (Number.isFinite(duration) ? duration : 0),
                         mode: 'align' as const,
                         segments: lineCount,
-                        matchedLines: lineCount,
+                        matchedLines: 0,
                         totalLines: lineCount,
-                        matchRate: 100,
+                        matchRate: null,
+                        needsReviewCount: 0,
+                        needsReviewRate: 0,
                         lowConfidenceIndices: [],
                         source: 'embedded' as const,
                         steps,
@@ -464,9 +569,11 @@ export const autoLrc = async (req: Request, res: Response) => {
                     duration: Number.isFinite(duration) && duration > 0 ? duration : 0,
                     mode: 'align' as const,
                     segments: lineCount,
-                    matchedLines: lineCount,
+                    matchedLines: 0,
                     totalLines: lineCount,
-                    matchRate: 100,
+                    matchRate: null,
+                    needsReviewCount: 0,
+                    needsReviewRate: 0,
                     lowConfidenceIndices: [],
                     source: 'lrclib' as const,
                     steps,
@@ -492,13 +599,30 @@ export const autoLrc = async (req: Request, res: Response) => {
         );
     }
 
-    const ai = await generateLrcWithWorker({
-        ...audio,
-        language,
-        plainLyrics: bestPlainLyrics || undefined,
-        model,
-        vocalEnhance,
-    });
+    const { signal, cleanup } = createRequestAbortSignal(res);
+    let ai;
+    try {
+        ai = await generateLrcWithWorker({
+            buffer: audio.buffer,
+            filename: audio.filename,
+            mimetype: audio.mimetype,
+            language,
+            plainLyrics: bestPlainLyrics || undefined,
+            model,
+            aligner,
+            vocalEnhance,
+            signal,
+        });
+    } finally {
+        cleanup();
+    }
+
+    if (audio.songSnapshot) {
+        const stillSame = await Song.exists(buildAudioVersionFilter(audio.songSnapshot));
+        if (!stillSame) {
+            throw new ApiError(409, 'File âm thanh của bài hát đã thay đổi trong lúc tạo LRC. Vui lòng thử lại.');
+        }
+    }
 
     const source =
         ai.mode === 'align'
@@ -507,13 +631,27 @@ export const autoLrc = async (req: Request, res: Response) => {
                 : ('ai-align' as const)
             : ('ai-transcribe' as const);
 
+    const aligned = ai.alignedLines ?? ai.matchedLines ?? 0;
+    const total = ai.totalLines ?? ai.segments;
+    const ambiguous = ai.ambiguousLines ?? 0;
+    const missing = ai.missingLines ?? 0;
+
     steps.push(
         ai.mode === 'align'
-            ? `AI Whisper (${ai.model || 'small'}) đã căn mốc theo lời (${ai.matchedLines ?? ai.segments}/${ai.totalLines ?? ai.segments} câu khớp trực tiếp, ${ai.matchRate ?? 0}%)`
-            : `AI Whisper (${ai.model || 'small'}) đã tự nghe và tạo ${ai.segments} câu LRC`
+            ? `Căn lời (${ai.aligner || ai.model || 'ctc'}): ${aligned}/${total} chắc chắn (${ai.matchRate ?? 0}%), ${ambiguous} mơ hồ, ${missing} thiếu mốc`
+            : `AI Whisper (${ai.model || 'small'}) tự chép ${ai.segments} câu (chưa đối chiếu lời gốc — cần kiểm duyệt)`
     );
 
-    ok(res, { ...ai, source, steps }, 'Đã tạo LRC bằng quy trình kết hợp thành công!');
+    ok(
+        res,
+        {
+            ...ai,
+            source,
+            steps,
+            ...(audio.songSnapshot ? { audioVersion: audio.songSnapshot.audioVersion } : {}),
+        },
+        'Đã tạo LRC bằng quy trình kết hợp thành công!'
+    );
 };
 
 // [POST] /api/v1/admin/songs  (multipart: avatar + audio → MinIO covers/ + songs/)
@@ -566,17 +704,18 @@ export const create = async (req: Request, res: Response) => {
         coverKey: avatar?.key,
         audio: audio.url,
         audioKey: audio.key,
+        audioVersion: 1,
         createdBy: res.locals.account?._id ? String(res.locals.account._id) : undefined,
     });
     await song.save();
     // Waveform trích xuất ở nền để request tạo bài không phải chờ lrc-worker
-    extractWaveformInBackground(song._id, audio.key, rawAudioFile);
+    extractWaveformInBackground(song._id, audio.key, 1, rawAudioFile);
     if (song.status === 'active') {
         await maybeNotifyPublished(String(song._id));
     }
     await logAudit(res, 'create', 'songs', String(song._id), `Tạo bài hát "${song.title}"`);
 
-    created(res, song, 'Thêm mới bài hát thành công!');
+    created(res, decorateSongMedia(song, 'admin'), 'Thêm mới bài hát thành công!');
 };
 
 // [PATCH] /api/v1/admin/songs/:id
@@ -658,25 +797,51 @@ export const edit = async (req: Request, res: Response) => {
 
     const filesMap = (req.files || {}) as Record<string, Express.Multer.File[] | undefined>;
     const rawAudioFile = audio ? filesMap.audio?.[0] : undefined;
+    const currentAudioVersion = normalizeAudioVersion(song.audioVersion);
+    let nextAudioVersion = currentAudioVersion;
+
     if (audio) {
         const meta = getAudioMetadata(res);
+        nextAudioVersion = currentAudioVersion + 1;
+        const lrcForNewAudio = req.body.lrcForNewAudio === 'true' || req.body.lrcForNewAudio === true;
         Object.assign(update, {
             audio: audio.url,
             audioKey: audio.key,
+            audioVersion: nextAudioVersion,
             instrumentalAudio: '',
             instrumentalKey: '',
+            // Thay audio mà không xác nhận LRC mới cho bản audio mới → xóa LRC cũ để tránh lệch mốc
+            ...(lrcForNewAudio ? {} : { lrcLyrics: '' }),
             ...(meta?.duration ? { duration: meta.duration } : {}),
         });
-    } else if (req.body.duration !== undefined) {
-        const d = parseInt(String(req.body.duration), 10);
-        if (Number.isFinite(d) && d >= 0) update.duration = d;
+    } else {
+        // Khi chỉ lưu LRC trên audio hiện tại, kiểm tra audioVersion để không ghi đè LRC bản cũ lên audio mới
+        if (req.body.audioVersion !== undefined && req.body.audioVersion !== '') {
+            const expectedVersion = parseInt(String(req.body.audioVersion), 10);
+            if (
+                Number.isFinite(expectedVersion) &&
+                expectedVersion !== currentAudioVersion &&
+                req.body.lrcLyrics !== undefined &&
+                String(req.body.lrcLyrics) !== String(song.lrcLyrics || '')
+            ) {
+                throw new ApiError(
+                    409,
+                    'File âm thanh của bài hát đã thay đổi ở phiên khác. Vui lòng tải lại trang trước khi lưu LRC.'
+                );
+            }
+        }
+        if (req.body.duration !== undefined) {
+            const d = parseInt(String(req.body.duration), 10);
+            if (Number.isFinite(d) && d >= 0) update.duration = d;
+        }
     }
 
-    await Song.updateOne({ _id: song._id }, update);
     if (audio) {
-        // Waveform của audio cũ không còn đúng → gỡ ngay, trích xuất lại ở nền cho audio mới
-        await Song.updateOne({ _id: song._id }, { $unset: { waveformPeaks: 1 } });
-        extractWaveformInBackground(song._id, audio.key, rawAudioFile);
+        // Cập nhật audio + audioVersion + gỡ waveform cũ trong 1 lệnh atomic
+        await Song.updateOne({ _id: song._id }, { $set: update, $unset: { waveformPeaks: 1 } });
+        extractWaveformInBackground(song._id, audio.key, nextAudioVersion, rawAudioFile);
+    } else {
+        await Song.updateOne({ _id: song._id }, { $set: update });
     }
     if (update.status === 'active' && song.status !== 'active') {
         await maybeNotifyPublished(String(song._id));
@@ -694,7 +859,8 @@ export const edit = async (req: Request, res: Response) => {
     );
     await logAudit(res, 'update', 'songs', String(song._id), `Sửa bài hát "${update.title || song.title}"`);
 
-    ok(res, await Song.findById(song._id), 'Cập nhật thành công!');
+    const saved = await Song.findById(song._id);
+    ok(res, saved ? decorateSongMedia(saved, 'admin') : null, 'Cập nhật thành công!');
 };
 
 // [POST] /api/v1/admin/songs/:id/generate-waveform  (trích xuất sóng âm thật từ file nhạc trên MinIO)
@@ -705,17 +871,39 @@ export const generateWaveform = async (req: Request, res: Response) => {
     const key = song.audioKey || keyFromUrl(song.audio);
     if (!key) throw new ApiError(400, 'Chỉ hỗ trợ trích xuất waveform cho file âm thanh lưu trên MinIO');
 
-    const obj = await getObjectBuffer(key);
-    const peaks = await extractWaveformWithWorker({
-        buffer: obj.buffer,
-        filename: key.split('/').pop() || 'song.mp3',
-        mimetype: obj.contentType,
-        bars: 96,
-    });
+    const versionFilter = buildAudioVersionFilter(song);
+    const { signal, cleanup } = createRequestAbortSignal(res);
+    let peaks: number[] | null;
+    try {
+        const obj = await getObjectBuffer(key);
+        peaks = await extractWaveformWithWorker({
+            buffer: obj.buffer,
+            filename: key.split('/').pop() || 'song.mp3',
+            mimetype: obj.contentType,
+            bars: 96,
+            signal,
+        });
+    } finally {
+        cleanup();
+    }
     if (!peaks) throw new ApiError(503, 'Không thể kết nối lrc-worker để trích xuất waveform');
 
-    await Song.updateOne({ _id: song._id }, { waveformPeaks: peaks });
-    ok(res, { waveformPeaks: peaks }, 'Đã tạo dữ liệu sóng âm Waveform thành công!');
+    // Chỉ ghi waveform nếu phiên bản audio của bài hát không đổi trong lúc trích xuất
+    const updated = await Song.findOneAndUpdate(versionFilter, { $set: { waveformPeaks: peaks } }, { new: true })
+        .select('audioVersion')
+        .lean();
+    if (!updated) {
+        throw new ApiError(
+            409,
+            'File âm thanh của bài hát đã thay đổi (hoặc bài đã bị xóa) trong lúc tạo Waveform. Vui lòng thử lại.'
+        );
+    }
+
+    ok(
+        res,
+        { waveformPeaks: peaks, audioVersion: normalizeAudioVersion(updated.audioVersion) },
+        'Đã tạo dữ liệu sóng âm Waveform thành công!'
+    );
 };
 
 // [POST] /api/v1/admin/songs/:id/generate-karaoke  (tạo bản beat tắt giọng hát + lưu MinIO)
@@ -726,12 +914,20 @@ export const generateKaraoke = async (req: Request, res: Response) => {
     const key = song.audioKey || keyFromUrl(song.audio);
     if (!key) throw new ApiError(400, 'Chỉ hỗ trợ tạo bản Karaoke cho file âm thanh lưu trên MinIO');
 
-    const obj = await getObjectBuffer(key);
-    const karaokeBuf = await generateKaraokeWithWorker({
-        buffer: obj.buffer,
-        filename: key.split('/').pop() || 'song.mp3',
-        mimetype: obj.contentType,
-    });
+    const versionFilter = buildAudioVersionFilter(song);
+    const { signal, cleanup } = createRequestAbortSignal(res);
+    let karaokeBuf: Buffer;
+    try {
+        const obj = await getObjectBuffer(key);
+        karaokeBuf = await generateKaraokeWithWorker({
+            buffer: obj.buffer,
+            filename: key.split('/').pop() || 'song.mp3',
+            mimetype: obj.contentType,
+            signal,
+        });
+    } finally {
+        cleanup();
+    }
 
     const uploaded = await uploadObject(
         {
@@ -743,12 +939,12 @@ export const generateKaraoke = async (req: Request, res: Response) => {
         'songs/'
     );
 
-    // Chỉ gắn bản beat nếu audio của bài KHÔNG bị thay trong lúc tạo Karaoke (~vài phút) → tránh beat cũ gắn vào audio mới
+    // Chỉ gắn bản beat nếu phiên bản audio của bài KHÔNG bị thay trong lúc tạo Karaoke → tránh beat cũ gắn vào audio mới
     let current: { instrumentalKey?: string | null; instrumentalAudio?: string | null } | null = null;
     try {
         // new: false → trả về bản ghi TRƯỚC khi cập nhật (atomic) để xóa đúng beat cũ
         current = await Song.findOneAndUpdate(
-            { _id: song._id, deleted: false, audioKey: song.audioKey ?? null, audio: song.audio },
+            versionFilter,
             { $set: { instrumentalAudio: uploaded.url, instrumentalKey: uploaded.key } },
             { new: false }
         )
@@ -769,9 +965,22 @@ export const generateKaraoke = async (req: Request, res: Response) => {
     }
     await logAudit(res, 'update', 'songs', String(song._id), `Tạo bản beat Karaoke cho "${song.title}"`);
 
+    const decorated = decorateSongMedia(
+        {
+            _id: song._id,
+            audioVersion: normalizeAudioVersion(song.audioVersion),
+            instrumentalAudio: uploaded.url,
+            instrumentalKey: uploaded.key,
+        },
+        'admin'
+    );
     ok(
         res,
-        { instrumentalAudio: uploaded.url, instrumentalKey: uploaded.key },
+        {
+            instrumentalAudio: String(decorated.instrumentalAudio || uploaded.url),
+            instrumentalKey: uploaded.key,
+            audioVersion: normalizeAudioVersion(song.audioVersion),
+        },
         'Đã tạo bản beat Karaoke (tắt giọng ca sĩ) thành công!'
     );
 };

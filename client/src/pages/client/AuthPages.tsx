@@ -1,26 +1,15 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { authService } from '../../services/music.service';
-import { errorMessage } from '../../services/http';
+import { ApiClientError, errorMessage } from '../../services/http';
+import {
+    ensureGoogleGsiInitialized,
+    loadGoogleGsi,
+    setGoogleCredentialHandler,
+} from '../../helpers/googleGsi';
 import { usePageTitle } from '../../hooks/usePageTitle';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
-
-declare global {
-    interface Window {
-        google?: {
-            accounts?: {
-                id?: {
-                    initialize: (opts: {
-                        client_id: string;
-                        callback: (resp: { credential?: string }) => void;
-                    }) => void;
-                    renderButton: (el: HTMLElement, opts: Record<string, unknown>) => void;
-                };
-            };
-        };
-    }
-}
 
 function AuthCard({ title, subtitle, children }: { title: string; subtitle?: string; children: ReactNode }) {
     return (
@@ -31,54 +20,6 @@ function AuthCard({ title, subtitle, children }: { title: string; subtitle?: str
         </div>
     );
 }
-
-// ===================== Google Identity Services loader (singleton) =====================
-const GSI_SRC = 'https://accounts.google.com/gsi/client';
-let gsiLoadPromise: Promise<void> | null = null;
-let gsiInitializedFor: string | null = null;
-/** Callback hiện tại của trang đang mount (GSI chỉ initialize 1 lần cho mỗi clientId). */
-let gsiCredentialHandler: ((credential: string) => void) | null = null;
-
-const loadGsi = (): Promise<void> => {
-    if (window.google?.accounts?.id) return Promise.resolve();
-    if (gsiLoadPromise) return gsiLoadPromise;
-    gsiLoadPromise = new Promise<void>((resolve, reject) => {
-        const existing = document.querySelector<HTMLScriptElement>(`script[src="${GSI_SRC}"]`);
-        const script = existing || document.createElement('script');
-        const onLoad = () => resolve();
-        const onError = () => {
-            gsiLoadPromise = null;
-            script.remove();
-            reject(new Error('Không tải được Google Sign-In'));
-        };
-        script.addEventListener('load', onLoad, { once: true });
-        script.addEventListener('error', onError, { once: true });
-        if (!existing) {
-            script.src = GSI_SRC;
-            script.async = true;
-            script.defer = true;
-            document.head.appendChild(script);
-        } else if (window.google?.accounts?.id) {
-            resolve();
-        }
-    });
-    return gsiLoadPromise;
-};
-
-const ensureGsiInitialized = (clientId: string) => {
-    const gsi = window.google?.accounts?.id;
-    if (!gsi) return null;
-    if (gsiInitializedFor !== clientId) {
-        gsi.initialize({
-            client_id: clientId,
-            callback: (resp) => {
-                if (resp.credential) gsiCredentialHandler?.(resp.credential);
-            },
-        });
-        gsiInitializedFor = clientId;
-    }
-    return gsi;
-};
 
 function SubmitButton({ submitting, children }: { submitting: boolean; children: ReactNode }) {
     return (
@@ -102,6 +43,9 @@ export function LoginPage() {
     const [password, setPassword] = useState('');
     const [submitting, setSubmitting] = useState(false);
     const [googleClientId, setGoogleClientId] = useState('');
+    const [pendingGoogleLink, setPendingGoogleLink] = useState<{ idToken: string; email: string } | null>(null);
+    const [linkPassword, setLinkPassword] = useState('');
+    const [linkingGoogle, setLinkingGoogle] = useState(false);
     const googleBtnRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
@@ -130,7 +74,7 @@ export function LoginPage() {
         if (!googleClientId) return;
         let cancelled = false;
 
-        gsiCredentialHandler = async (credential: string) => {
+        setGoogleCredentialHandler(async (credential: string) => {
             const { toast: t, navigate: nav, location: loc, refresh: ref } = latestRef.current;
             try {
                 await authService.googleLogin(credential);
@@ -139,15 +83,21 @@ export function LoginPage() {
                 const from = (loc.state as { from?: string } | null)?.from;
                 nav(from || '/', { replace: true });
             } catch (err) {
+                if (err instanceof ApiClientError && err.status === 409 && err.errors?.code === 'GOOGLE_LINK_REQUIRED') {
+                    setPendingGoogleLink({ idToken: credential, email: err.errors.email || '' });
+                    setLinkPassword('');
+                    t.error('Vui lòng nhập mật khẩu tài khoản hiện có để xác nhận liên kết Google.');
+                    return;
+                }
                 t.error(errorMessage(err));
             }
-        };
+        });
 
-        loadGsi()
+        loadGoogleGsi()
             .then(() => {
                 const container = googleBtnRef.current;
                 if (cancelled || !container) return;
-                const gsi = ensureGsiInitialized(googleClientId);
+                const gsi = ensureGoogleGsiInitialized(googleClientId);
                 if (!gsi) return;
                 container.innerHTML = '';
                 gsi.renderButton(container, {
@@ -162,11 +112,28 @@ export function LoginPage() {
 
         return () => {
             cancelled = true;
-            gsiCredentialHandler = null;
+            setGoogleCredentialHandler(null);
         };
     }, [googleClientId]);
 
     if (user) return <Navigate to="/" replace />;
+
+    const onConfirmGoogleLink = async (e: FormEvent) => {
+        e.preventDefault();
+        if (!pendingGoogleLink || !linkPassword) return;
+        setLinkingGoogle(true);
+        try {
+            await authService.googleLogin(pendingGoogleLink.idToken, linkPassword);
+            await refresh();
+            toast.success('Đã xác thực và liên kết tài khoản Google thành công');
+            const from = (location.state as { from?: string } | null)?.from;
+            navigate(from || '/', { replace: true });
+        } catch (err) {
+            toast.error(errorMessage(err));
+        } finally {
+            setLinkingGoogle(false);
+        }
+    };
 
     const onSubmit = async (e: FormEvent) => {
         e.preventDefault();
@@ -205,6 +172,43 @@ export function LoginPage() {
                         <hr className="flex-grow-1 m-0" />
                     </div>
                     <div ref={googleBtnRef} className="d-flex justify-content-center" />
+                    {pendingGoogleLink && (
+                        <form onSubmit={onConfirmGoogleLink} className="mt-3 p-3 border rounded bg-light">
+                            <div className="small mb-2">
+                                Email <strong>{pendingGoogleLink.email}</strong> đã có tài khoản trên hệ thống. Nhập mật khẩu
+                                hiện có để xác nhận liên kết với Google:
+                            </div>
+                            <div className="form-group mb-2">
+                                <label htmlFor="googleLinkPassword" className="small mb-1">
+                                    Mật khẩu tài khoản hiện có
+                                </label>
+                                <input
+                                    id="googleLinkPassword"
+                                    type="password"
+                                    className="form-control form-control-sm"
+                                    required
+                                    autoFocus
+                                    value={linkPassword}
+                                    onChange={(e) => setLinkPassword(e.target.value)}
+                                />
+                            </div>
+                            <div className="d-flex" style={{ gap: 8 }}>
+                                <button type="submit" className="pro-btn pro-btn--primary pro-btn--sm" disabled={linkingGoogle}>
+                                    {linkingGoogle ? 'Đang xác nhận...' : 'Xác nhận liên kết & Đăng nhập'}
+                                </button>
+                                <button
+                                    type="button"
+                                    className="pro-btn pro-btn--secondary pro-btn--sm"
+                                    onClick={() => {
+                                        setPendingGoogleLink(null);
+                                        setLinkPassword('');
+                                    }}
+                                >
+                                    Hủy
+                                </button>
+                            </div>
+                        </form>
+                    )}
                 </div>
             )}
 

@@ -331,6 +331,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         listenRetryAtRef.current = 0;
     }, []);
     const pendingSeekRef = useRef<number | null>(null);
+    const refreshedTrackRef = useRef<string | null>(null);
     const stateRef = useRef({ queue, index, shuffle, repeat, volume, muted });
     stateRef.current = { queue, index, shuffle, repeat, volume, muted };
 
@@ -823,13 +824,59 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         };
         const onWaiting = () => setBuffering(true);
         const onPlaying = () => {
+            refreshedTrackRef.current = null;
             setBuffering(false);
             setIsPlaying(true);
         };
         const onError = () => {
             setBuffering(false);
             setIsPlaying(false);
-            if (audio.src) setError('Không tải được file âm thanh');
+            if (!audio.src) return;
+
+            const { queue: q, index: i } = stateRef.current;
+            const track = q[i] || null;
+            const currentSrc = karaokeModeRef.current && track?.instrumentalAudio ? track.instrumentalAudio : track?.audio;
+            const refreshKey = track ? `${track._id}:${karaokeModeRef.current ? 'k' : 'a'}` : '';
+            if (
+                track &&
+                currentSrc &&
+                currentSrc.includes('/api/v1/media/songs/') &&
+                refreshedTrackRef.current !== refreshKey
+            ) {
+                refreshedTrackRef.current = refreshKey;
+                const savedTime = audio.currentTime || 0;
+                musicService
+                    .refreshStreamUrl(track._id)
+                    .then((r) => {
+                        const freshAudio = r.data.audio;
+                        const freshKaraoke = r.data.instrumentalAudio;
+                        const nextSrc = karaokeModeRef.current && freshKaraoke ? freshKaraoke : freshAudio;
+                        if (!nextSrc) {
+                            setError('Bài hát không còn khả dụng');
+                            return;
+                        }
+                        setQueue((prev) =>
+                            prev.map((item) =>
+                                item._id === track._id
+                                    ? {
+                                          ...item,
+                                          audio: freshAudio || item.audio,
+                                          instrumentalAudio: freshKaraoke ?? item.instrumentalAudio,
+                                      }
+                                    : item
+                            )
+                        );
+                        setError(null);
+                        assignSrc(audio, nextSrc);
+                        if (savedTime > 0) pendingSeekRef.current = savedTime;
+                        safePlay();
+                    })
+                    .catch(() => {
+                        setError('Bài hát không còn khả dụng hoặc đã bị ẩn');
+                    });
+                return;
+            }
+            setError('Không tải được file âm thanh');
         };
         const onEnded = () => {
             setIsPlaying(false);
@@ -904,7 +951,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             audio.removeEventListener('error', onError);
             audio.removeEventListener('ended', onEnded);
         };
-    }, [loadIndex, pickNextIndex, persistState, reportListenOnce, safePlay, resetListenTracking]);
+    }, [loadIndex, pickNextIndex, persistState, reportListenOnce, safePlay, resetListenTracking, assignSrc]);
 
     // Dọn dẹp khi rời khu vực client (ví dụ sang /admin): dừng nhạc, giải phóng Media Session & AudioContext
     useEffect(() => {

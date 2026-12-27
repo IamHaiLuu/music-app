@@ -60,8 +60,9 @@ services:
       MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-musicapp}
       MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
       MINIO_BUCKET: ${MINIO_BUCKET:-music-app}
-      # Trình duyệt tải media qua nginx cùng origin → không lộ cổng MinIO, không CORS
+      # Trình duyệt tải ảnh công khai (covers/avatars/branding) qua nginx cùng origin; riêng audio songs/ đi qua API có chữ ký ngắn hạn
       MINIO_PUBLIC_URL: /media
+      MEDIA_URL_TTL_SEC: ${MEDIA_URL_TTL_SEC:-900}
       UPLOAD_MAX_IMAGE_MB: ${UPLOAD_MAX_IMAGE_MB:-5}
       UPLOAD_MAX_AUDIO_MB: ${UPLOAD_MAX_AUDIO_MB:-50}
       BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
@@ -87,24 +88,27 @@ services:
       retries: 10
       start_period: 40s
 
-  # AI Local tạo LRC đồng bộ lời bài hát (faster-whisper CUDA GPU tự fallback CPU, tự tải model vào whisper_cache)
+  # AI Local tạo LRC đồng bộ lời bài hát (mặc định chạy CPU để tương thích mọi máy & CI;
+  # máy có NVIDIA GPU chạy kèm override: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build)
   lrc-worker:
     build:
       context: .
       dockerfile: docker/lrc-worker.Dockerfile
+      args:
+        PYTORCH_INDEX_URL: ${PYTORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}
     image: music-app-lrc-worker:latest
     restart: unless-stopped
     environment:
       WHISPER_MODEL: ${WHISPER_MODEL:-large-v3-turbo}
-      WHISPER_DEVICE: ${WHISPER_DEVICE:-auto}
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
       WHISPER_CPU_THREADS: ${WHISPER_CPU_THREADS:-4}
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
+      LRC_MAX_AUDIO_MB: ${UPLOAD_MAX_AUDIO_MB:-50}
+      LRC_MAX_AUDIO_DURATION_SEC: ${LRC_MAX_AUDIO_DURATION_SEC:-900}
+      LRC_MAX_PENDING_JOBS: ${LRC_MAX_PENDING_JOBS:-2}
+      LRC_MAX_WAVEFORM_JOBS: ${LRC_MAX_WAVEFORM_JOBS:-4}
+      LRC_TRANSCRIBE_TIMEOUT_SEC: ${LRC_TRANSCRIBE_TIMEOUT_SEC:-450}
+      LRC_KARAOKE_TIMEOUT_SEC: ${LRC_KARAOKE_TIMEOUT_SEC:-110}
+      LRC_WAVEFORM_TIMEOUT_SEC: ${LRC_WAVEFORM_TIMEOUT_SEC:-25}
     volumes:
       - whisper_cache:/root/.cache
     healthcheck:

@@ -1,0 +1,27 @@
+{
+  "description": "Mẫu manifest bộ dữ liệu đánh giá căn LRC (±300ms theo MIREX). Tách tuyệt đối song_id và recording_id giữa dev và test.",
+  "items": [
+    {
+      "recording_id": "bai-hat-a-studio-v1",
+      "song_id": "bai-hat-a",
+      "split": "dev",
+      "language": "vi",
+      "rights_confirmed": true,
+      "license": "CC-BY-4.0 / Licensed master",
+      "audio_path": "dataset/dev/bai-hat-a.wav",
+      "reference_lrc_path": "dataset/dev/bai-hat-a.ref.lrc",
+      "reviewed_lrc_path": "dataset/dev/bai-hat-a.reviewed.lrc"
+    },
+    {
+      "recording_id": "bai-hat-b-acoustic-v1",
+      "song_id": "bai-hat-b",
+      "split": "test",
+      "language": "vi",
+      "rights_confirmed": true,
+      "license": "CC-BY-4.0 / Licensed master",
+      "audio_path": "dataset/test/bai-hat-b.wav",
+      "reference_lrc_path": "dataset/test/bai-hat-b.ref.lrc",
+      "reviewed_lrc_path": "dataset/test/bai-hat-b.reviewed.lrc"
+    }
+  ]
+}

@@ -2,6 +2,7 @@ import Singer from '../models/singer.model';
 import Topic from '../models/topic.model';
 import Album from '../models/album.model';
 import { validObjectIds } from './adminList';
+import { decorateSongMedia } from '../services/mediaAccess.service';
 
 interface HasRelations {
     singerId?: string | null;
@@ -45,7 +46,7 @@ export const attachSingers = async <T extends HasRelations>(songs: T[], onlyActi
             .map((s) => ({ _id: String(s._id), fullName: s.fullName || '', avatar: s.avatar || undefined, slug: s.slug || undefined }));
 
         return {
-            ...plain(song),
+            ...decorateSongMedia(plain(song), 'client'),
             infoSinger: primary || (infoSingers[0] ? map.get(infoSingers[0]._id) || null : null),
             infoSingers,
         };
@@ -71,7 +72,7 @@ export const attachSingerAndTopic = async <T extends HasRelations>(songs: T[]) =
     const albumMap = new Map(albums.map((a) => [String(a._id), a]));
 
     return songs.map((song) => ({
-        ...plain(song),
+        ...decorateSongMedia(plain(song), 'admin'),
         infoSinger: (song.singerId && singerMap.get(song.singerId)) || null,
         infoTopic: (song.topicId && topicMap.get(song.topicId)) || null,
         infoAlbum: (song.albumId && albumMap.get(song.albumId)) || null,

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import * as music from '../../../controllers/api/v1/client/music.controller';
+import * as media from '../../../controllers/api/v1/client/media.controller';
 import * as auth from '../../../controllers/api/v1/client/auth.controller';
 import * as community from '../../../controllers/api/v1/client/community.controller';
 import * as engagement from '../../../controllers/api/v1/client/engagement.controller';
@@ -25,6 +26,7 @@ router.get('/albums', music.albums);
 router.get('/albums/:slugOrId', music.albumDetail);
 router.get('/charts', music.charts);
 
+router.get('/songs/:idSong/stream-url', media.refreshSongStreamUrl);
 router.get('/songs/:idSong/related', music.relatedSongs);
 router.get('/songs/:idSong/comments', community.commentsBySong);
 router.post('/songs/:idSong/comments', requireUser, community.commentCreate);
@@ -66,6 +68,7 @@ router.get('/settings/general', music.settingGeneral);
 // ---------- Auth (client user) ----------
 router.get('/auth/config', auth.authConfig);
 router.post('/auth/google', authLimiter, auth.googleLogin);
+router.post('/auth/google/link', requireUser, authLimiter, auth.linkGoogle);
 router.get('/auth/sessions', requireUser, auth.sessionsIndex);
 router.delete('/auth/sessions', requireUser, auth.sessionsRevokeOthers);
 router.delete('/auth/sessions/:id', requireUser, auth.sessionRevoke);

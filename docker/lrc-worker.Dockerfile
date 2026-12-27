@@ -24,17 +24,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Cài PyTorch + Torchaudio CUDA 12.4 trước (tự fallback CPU nếu không có GPU)
+ARG PYTORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
+
+# Cài PyTorch + Torchaudio (mặc định CPU gọn nhẹ cho CI & máy thường; docker-compose.gpu.yml truyền cu124)
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --no-cache-dir \
     torch==2.5.1 torchaudio==2.5.1 \
-    --index-url https://download.pytorch.org/whl/cu124
+    --index-url ${PYTORCH_INDEX_URL}
 
 COPY lrc-worker/requirements.txt ./
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --no-cache-dir -r requirements.txt
 
-COPY lrc-worker/app.py ./
+COPY lrc-worker/app.py lrc-worker/ctc_aligner.py ./
+COPY lrc-worker/eval ./eval
 
 EXPOSE 8000
 HEALTHCHECK --interval=20s --timeout=5s --start-period=25s --retries=5 \

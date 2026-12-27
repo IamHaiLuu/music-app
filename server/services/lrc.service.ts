@@ -95,6 +95,8 @@ export const getLrcWorkerStatus = async (): Promise<LrcWorkerStatus> => {
             model?: string;
             defaultModel?: string;
             availableModels?: string[];
+            aligner?: string;
+            availableAligners?: string[];
             device?: string;
             loaded?: boolean;
         };
@@ -103,6 +105,8 @@ export const getLrcWorkerStatus = async (): Promise<LrcWorkerStatus> => {
             model: data.model,
             defaultModel: data.defaultModel,
             availableModels: data.availableModels,
+            aligner: data.aligner,
+            availableAligners: data.availableAligners,
             device: data.device,
             loaded: data.loaded,
         };
@@ -111,9 +115,55 @@ export const getLrcWorkerStatus = async (): Promise<LrcWorkerStatus> => {
     }
 };
 
+const TRANSCRIBE_API_TIMEOUT_MS = 480_000;
+const TRANSCRIBE_WORKER_DEADLINE_MS = 450_000;
+const WAVEFORM_API_TIMEOUT_MS = 30_000;
+const WAVEFORM_WORKER_DEADLINE_MS = 25_000;
+const KARAOKE_API_TIMEOUT_MS = 120_000;
+const KARAOKE_WORKER_DEADLINE_MS = 110_000;
+
+const combineSignals = (timeoutMs: number, callerSignal?: AbortSignal): AbortSignal => {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    if (!callerSignal) return timeoutSignal;
+    return AbortSignal.any([timeoutSignal, callerSignal]);
+};
+
+const assertAudioSizeWithinLimit = (buffer: Buffer): void => {
+    if (!buffer || buffer.length === 0) {
+        throw new ApiError(400, 'File âm thanh trống');
+    }
+    if (buffer.length > env.upload.maxAudioBytes) {
+        const mb = Math.round(env.upload.maxAudioBytes / (1024 * 1024));
+        throw new ApiError(413, `File âm thanh vượt quá giới hạn tối đa ${mb}MB`);
+    }
+};
+
+const mapWorkerHttpError = async (res: Response, actionLabel: string): Promise<ApiError> => {
+    const detail = await res.json().catch(() => ({ detail: res.statusText }));
+    const msg = (detail as { detail?: string }).detail || res.statusText;
+    if (res.status === 400 || res.status === 413 || res.status === 429 || res.status === 503 || res.status === 504) {
+        return new ApiError(res.status, `${actionLabel}: ${msg}`);
+    }
+    return new ApiError(502, `${actionLabel}: ${msg}`);
+};
+
+const mapWorkerFetchError = (error: unknown, actionLabel: string, callerSignal?: AbortSignal): ApiError => {
+    if (callerSignal?.aborted) {
+        return new ApiError(499, `${actionLabel} đã bị hủy`);
+    }
+    if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+        return new ApiError(504, `${actionLabel} vượt quá thời hạn xử lý`);
+    }
+    const msg = error instanceof Error ? error.message : String(error);
+    return new ApiError(
+        503,
+        `Không kết nối được dịch vụ xử lý âm thanh (${env.lrcWorkerUrl}). Hãy chắc chắn container lrc-worker đang chạy. (${msg})`
+    );
+};
+
 /**
- * Gửi file audio (+ plainLyrics tùy chọn để căn giờ) tới container lrc-worker (faster-whisper)
- * chạy cục bộ trong Docker.
+ * Gửi file audio (+ plainLyrics tùy chọn để căn giờ) tới container lrc-worker (Demucs + Whisper)
+ * chạy cục bộ trong Docker, kèm thời hạn xử lý đồng bộ với worker và hủy khi client ngắt kết nối.
  */
 export const generateLrcWithWorker = async (params: {
     buffer: Buffer;
@@ -122,34 +172,35 @@ export const generateLrcWithWorker = async (params: {
     language?: string;
     plainLyrics?: string;
     model?: string;
+    aligner?: string;
     vocalEnhance?: boolean;
+    signal?: AbortSignal;
 }): Promise<LrcGenerateResult> => {
+    assertAudioSizeWithinLimit(params.buffer);
+
     const fd = new FormData();
     const bytes = new Uint8Array(params.buffer.buffer, params.buffer.byteOffset, params.buffer.byteLength);
     fd.append('audio', new Blob([bytes as BlobPart], { type: params.mimetype || 'audio/mpeg' }), params.filename || 'song.mp3');
     if (params.language) fd.append('language', params.language);
     if (params.plainLyrics) fd.append('plainLyrics', params.plainLyrics);
     if (params.model) fd.append('model', params.model);
+    if (params.aligner) fd.append('aligner', params.aligner);
     if (params.vocalEnhance !== undefined) fd.append('vocalEnhance', String(params.vocalEnhance));
 
     let res: Response;
     try {
         res = await fetch(`${env.lrcWorkerUrl}/transcribe`, {
             method: 'POST',
+            headers: { 'X-Job-Timeout-Ms': String(TRANSCRIBE_WORKER_DEADLINE_MS) },
             body: fd,
-            signal: AbortSignal.timeout(480_000), // tối đa 8 phút cho bài dài / model large-v3-turbo trên CPU
+            signal: combineSignals(TRANSCRIBE_API_TIMEOUT_MS, params.signal),
         });
     } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        throw new ApiError(
-            503,
-            `Không kết nối được dịch vụ AI tạo LRC (${env.lrcWorkerUrl}). Hãy chắc chắn container lrc-worker đang chạy. (${msg})`
-        );
+        throw mapWorkerFetchError(error, 'AI tạo LRC', params.signal);
     }
 
     if (!res.ok) {
-        const detail = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new ApiError(502, `AI tạo LRC thất bại: ${(detail as { detail?: string }).detail || res.statusText}`);
+        throw await mapWorkerHttpError(res, 'AI tạo LRC thất bại');
     }
 
     return (await res.json()) as LrcGenerateResult;
@@ -161,7 +212,11 @@ export const extractWaveformWithWorker = async (params: {
     filename: string;
     mimetype: string;
     bars?: number;
+    signal?: AbortSignal;
 }): Promise<number[] | null> => {
+    if (!params.buffer || params.buffer.length === 0 || params.buffer.length > env.upload.maxAudioBytes) {
+        return null;
+    }
     try {
         const fd = new FormData();
         const bytes = new Uint8Array(params.buffer.buffer, params.buffer.byteOffset, params.buffer.byteLength);
@@ -169,8 +224,9 @@ export const extractWaveformWithWorker = async (params: {
         if (params.bars) fd.append('bars', String(params.bars));
         const res = await fetch(`${env.lrcWorkerUrl}/waveform`, {
             method: 'POST',
+            headers: { 'X-Job-Timeout-Ms': String(WAVEFORM_WORKER_DEADLINE_MS) },
             body: fd,
-            signal: AbortSignal.timeout(30_000),
+            signal: combineSignals(WAVEFORM_API_TIMEOUT_MS, params.signal),
         });
         if (!res.ok) return null;
         const json = (await res.json()) as { peaks?: number[] };
@@ -180,12 +236,15 @@ export const extractWaveformWithWorker = async (params: {
     }
 };
 
-/** Tạo bản Beat Karaoke (tắt giọng ca sĩ) bằng FFmpeg trên lrc-worker → trả về MP3 Buffer. */
+/** Tạo bản Beat Karaoke (tắt giọng ca sĩ) bằng Demucs/FFmpeg trên lrc-worker → trả về MP3 Buffer. */
 export const generateKaraokeWithWorker = async (params: {
     buffer: Buffer;
     filename: string;
     mimetype: string;
+    signal?: AbortSignal;
 }): Promise<Buffer> => {
+    assertAudioSizeWithinLimit(params.buffer);
+
     const fd = new FormData();
     const bytes = new Uint8Array(params.buffer.buffer, params.buffer.byteOffset, params.buffer.byteLength);
     fd.append('audio', new Blob([bytes as BlobPart], { type: params.mimetype || 'audio/mpeg' }), params.filename || 'song.mp3');
@@ -194,16 +253,15 @@ export const generateKaraokeWithWorker = async (params: {
     try {
         res = await fetch(`${env.lrcWorkerUrl}/karaoke`, {
             method: 'POST',
+            headers: { 'X-Job-Timeout-Ms': String(KARAOKE_WORKER_DEADLINE_MS) },
             body: fd,
-            signal: AbortSignal.timeout(120_000),
+            signal: combineSignals(KARAOKE_API_TIMEOUT_MS, params.signal),
         });
     } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        throw new ApiError(503, `Không kết nối được dịch vụ xử lý âm thanh (${env.lrcWorkerUrl}). (${msg})`);
+        throw mapWorkerFetchError(error, 'Tạo bản Karaoke', params.signal);
     }
     if (!res.ok) {
-        const detail = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new ApiError(502, `Tạo bản Karaoke thất bại: ${(detail as { detail?: string }).detail || res.statusText}`);
+        throw await mapWorkerHttpError(res, 'Tạo bản Karaoke thất bại');
     }
     return Buffer.from(await res.arrayBuffer());
 };

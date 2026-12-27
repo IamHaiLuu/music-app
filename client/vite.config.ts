@@ -58,7 +58,16 @@ export default defineConfig(({ mode }) => {
                 // Cùng origin trong dev → cookie httpOnly hoạt động không cần cấu hình thêm
                 '/api': { target: apiTarget, changeOrigin: true },
                 '/socket.io': { target: apiTarget, ws: true, changeOrigin: true },
-                // Media qua đường dẫn tương đối /media/* (giống nginx trong Docker) → MinIO bucket
+                // Chặn truy cập trực tiếp audio riêng tư songs/ trong dev giống nginx
+                '/media/songs': {
+                    target: apiTarget,
+                    bypass(_req, res) {
+                        res.statusCode = 403;
+                        res.end('Forbidden');
+                        return true;
+                    },
+                },
+                // Media công khai qua đường dẫn tương đối /media/* (giống nginx trong Docker) → MinIO bucket
                 '/media': {
                     target: mediaTarget,
                     changeOrigin: true,

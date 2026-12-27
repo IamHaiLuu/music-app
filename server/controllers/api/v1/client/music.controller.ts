@@ -15,6 +15,7 @@ import { ok, ApiError, str } from '../../../../helpers/response';
 import { escapeRegex } from '../../../../helpers/escapeRegex';
 import { convertToSlug } from '../../../../helpers/convertToSlug';
 import { attachSingers } from '../../../../helpers/songRelations';
+import { decorateSongMedia } from '../../../../services/mediaAccess.service';
 import { validObjectIds } from '../../../../helpers/adminList';
 import paginationHelper from '../../../../helpers/pagination';
 import type { FavoriteType, LikeType } from '../../../../types/api';
@@ -88,7 +89,9 @@ export const songsByTopic = async (req: Request, res: Response) => {
     const p = paginationHelper({ currentPage: 1, limitItems }, { page: parsePage(req.query.page) }, totalItems);
 
     const songs = await Song.find(find)
-        .select('avatar title slug singerId singerIds topicId albumId duration like listen audio lrcLyrics instrumentalAudio waveformPeaks updatedAt')
+        .select(
+            'avatar title slug singerId singerIds topicId albumId duration like listen allowDownload audio audioKey audioVersion lrcLyrics instrumentalAudio instrumentalKey waveformPeaks updatedAt'
+        )
         .sort({ position: -1, createdAt: -1 })
         .skip(p.skip)
         .limit(p.limitItems);
@@ -141,7 +144,7 @@ export const songDetail = async (req: Request, res: Response) => {
     ok(
         res,
         {
-            song,
+            song: decorateSongMedia(song, 'client'),
             singer: primarySinger,
             singers,
             topic: primaryTopic,
@@ -328,7 +331,7 @@ export const favoriteSongs = async (req: Request, res: Response) => {
         if (!infoSong || seen.has(item.songId as string)) continue;
         seen.add(item.songId as string);
         const infoSinger = (infoSong.singerId && singerMap.get(infoSong.singerId)) || null;
-        data.push({ ...item.toObject(), infoSong, infoSinger });
+        data.push({ ...item.toObject(), infoSong: decorateSongMedia(infoSong, 'client'), infoSinger });
     }
 
     ok(res, data, 'Favorite Songs');

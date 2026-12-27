@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import type { AdminSongItem, LrcGenerateResult, LrcWorkerStatus, SongFormOptions } from '@shared/types/api';
+import type { AdminSongItem, LrcAlignerType, LrcGenerateResult, LrcWorkerStatus, SongFormOptions } from '@shared/types/api';
 import { adminService } from '../../../services/admin.service';
 import { errorMessage } from '../../../services/http';
 import { useFetch } from '../../../hooks/useFetch';
@@ -10,7 +10,7 @@ import { formatTime } from '../../../contexts/PlayerContext';
 import { CatalogListPage } from '../../../components/admin/CatalogListPage';
 import { AudioUpload, ImageUpload, RichTextEditor, StatusRadios } from '../../../components/admin/FormControls';
 import { StatusBadge, type FilterChip, type SortOption } from '../../../components/admin/ListControls';
-import { LrcStudioModal, stripHtmlToPlainLines } from '../../../components/admin/LrcStudioModal';
+import { LrcStudioModal, stripHtmlToPlainLines, type LrcReviewSummary } from '../../../components/admin/LrcStudioModal';
 import { AsyncView } from '../../../components/common/AsyncView';
 import { SafeHtml } from '../../../components/common/SafeHtml';
 import { RequirePermission } from '../../../guards/guards';
@@ -277,6 +277,8 @@ export function SongFormPage() {
     const [avatar, setAvatar] = useState<File | null>(null);
     const [removeAvatar, setRemoveAvatar] = useState(false);
     const [audio, setAudio] = useState<File | null>(null);
+    const [audioVersion, setAudioVersion] = useState<number>(1);
+    const [lrcForNewAudio, setLrcForNewAudio] = useState(false);
     const [current, setCurrent] = useState<{
         avatar?: string;
         audio?: string;
@@ -295,6 +297,7 @@ export function SongFormPage() {
     const [workerStatus, setWorkerStatus] = useState<LrcWorkerStatus | null>(null);
     const [lrcLang, setLrcLang] = useState('');
     const [lrcModel, setLrcModel] = useState('');
+    const [lrcAligner, setLrcAligner] = useState<LrcAlignerType>('ctc');
     const [vocalEnhance, setVocalEnhance] = useState(true);
     const [alignWithLyrics, setAlignWithLyrics] = useState(true);
     const [lookingUpLrc, setLookingUpLrc] = useState(false);
@@ -302,7 +305,9 @@ export function SongFormPage() {
     const [genLabel, setGenLabel] = useState('');
     const [genElapsedSec, setGenElapsedSec] = useState(0);
     const [lastLrcReport, setLastLrcReport] = useState<LrcGenerateResult | null>(null);
+    const [postReviewSummary, setPostReviewSummary] = useState<LrcReviewSummary | null>(null);
     const [studioOpen, setStudioOpen] = useState(false);
+    const [studioReviewOnly, setStudioReviewOnly] = useState(false);
     const [audioObjectUrl, setAudioObjectUrl] = useState<string | null>(null);
     const lrcFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -350,6 +355,8 @@ export function SongFormPage() {
                     setAllowDownload(!!s.allowDownload);
                     setPosition(s.position != null ? String(s.position) : '');
                     setStatus(s.status || 'active');
+                    setAudioVersion(s.audioVersion ?? 1);
+                    setLrcForNewAudio(false);
                     setCurrent({
                         avatar: s.avatar,
                         audio: s.audio,
@@ -367,7 +374,13 @@ export function SongFormPage() {
     // Tự động đọc metadata (ID3 tags / duration / embedded LRC) khi chọn file âm thanh
     const onSelectAudio = async (file: File | null) => {
         setAudio(file);
+        setLrcForNewAudio(false);
         if (!file) return;
+        const hadExistingLrc = isEdit && !!lrcLyrics.trim();
+        if (hadExistingLrc) {
+            setLrcLyrics('');
+            setLastLrcReport(null);
+        }
         setParsing(true);
         try {
             const r = await adminService.songs.parseMetadata(file);
@@ -377,9 +390,12 @@ export function SongFormPage() {
                 notes.push(formatTime(r.data.duration));
             }
             if (!title.trim() && r.data.title) setTitle(r.data.title);
-            if (!lrcLyrics.trim() && r.data.lrcLyrics) {
+            if (r.data.lrcLyrics) {
                 setLrcLyrics(r.data.lrcLyrics);
+                setLrcForNewAudio(true);
                 notes.push('nhúng sẵn LRC');
+            } else if (hadExistingLrc) {
+                notes.push('đã gỡ LRC của bản âm thanh cũ');
             }
             if (!lyrics.trim() && r.data.plainLyrics) {
                 setLyrics(plainTextToHtml(r.data.plainLyrics));
@@ -389,7 +405,9 @@ export function SongFormPage() {
                 toast.success(`Đã đọc metadata file nhạc (${notes.join(' · ')})`);
             }
         } catch {
-            // không chặn upload nếu file không có ID3 tags
+            if (hadExistingLrc) {
+                toast.success('Đã gỡ LRC của bản âm thanh cũ — hãy tạo hoặc nhập LRC cho file mới nếu cần.');
+            }
         } finally {
             setParsing(false);
         }
@@ -416,6 +434,7 @@ export function SongFormPage() {
             }
             if (r.data.lrcLyrics) {
                 setLrcLyrics(r.data.lrcLyrics);
+                if (audio) setLrcForNewAudio(true);
             }
             if (!lyrics.trim() && r.data.plainLyrics) {
                 setLyrics(plainTextToHtml(r.data.plainLyrics));
@@ -454,6 +473,7 @@ export function SongFormPage() {
         if (duration > 0) form.append('duration', String(duration));
         if (lrcLang) form.append('language', lrcLang);
         if (lrcModel) form.append('model', lrcModel);
+        form.append('aligner', lrcAligner);
         form.append('vocalEnhance', String(vocalEnhance));
         const cleanPlain = buildPlainLyricsForWorker();
         if (cleanPlain) form.append('plainLyrics', cleanPlain);
@@ -463,20 +483,24 @@ export function SongFormPage() {
         try {
             const r = await adminService.songs.autoLrc(form);
             setLrcLyrics(r.data.lrcLyrics);
+            if (audio) setLrcForNewAudio(true);
+            if (r.data.audioVersion) setAudioVersion(r.data.audioVersion);
             setLastLrcReport(r.data);
+            setPostReviewSummary(null);
             if (!lyrics.trim() && r.data.plainLyrics) {
                 setLyrics(plainTextToHtml(r.data.plainLyrics));
             }
             const sourceLabel: Record<string, string> = {
                 embedded: 'Thẻ nhúng trong file nhạc',
                 lrclib: 'LRCLIB',
-                'lrclib+ai-align': 'LRCLIB (lời) + AI Whisper (căn mốc)',
-                'ai-align': 'AI Whisper căn theo lời đã nhập',
-                'ai-transcribe': 'AI Whisper tự nghe & ghi lời',
+                'lrclib+ai-align': 'LRCLIB (lời) + Căn mốc âm học',
+                'ai-align': 'Căn mốc theo lời chuẩn',
+                'ai-transcribe': 'AI Whisper tự chép lời (chưa đối chiếu lời gốc)',
             };
+            const reviewCnt = r.data.needsReviewCount ?? r.data.reviewIndices?.length ?? 0;
             const rateStr =
-                typeof r.data.matchRate === 'number' && r.data.mode === 'align'
-                    ? ` · khớp ${r.data.matchedLines}/${r.data.totalLines} câu (${r.data.matchRate}%)`
+                r.data.mode === 'align' && typeof r.data.matchRate === 'number'
+                    ? ` · chắc chắn ${r.data.alignedLines ?? r.data.matchedLines}/${r.data.totalLines} câu (${r.data.matchRate}%)${reviewCnt > 0 ? `, ${reviewCnt} câu cần duyệt` : ''}`
                     : ` · ${r.data.segments} câu`;
             toast.success(`${sourceLabel[r.data.source || ''] || 'Đã tạo LRC'}${rateStr}`, 6000);
             if (r.data.model) {
@@ -500,6 +524,7 @@ export function SongFormPage() {
         else if (id) form.append('songId', id);
         if (lrcLang) form.append('language', lrcLang);
         if (lrcModel) form.append('model', lrcModel);
+        form.append('aligner', lrcAligner);
         form.append('vocalEnhance', String(vocalEnhance));
         const cleanPlain = buildPlainLyricsForWorker();
         if (cleanPlain) form.append('plainLyrics', cleanPlain);
@@ -509,16 +534,20 @@ export function SongFormPage() {
         try {
             const r = await adminService.songs.generateLrc(form);
             setLrcLyrics(r.data.lrcLyrics);
+            if (audio) setLrcForNewAudio(true);
+            if (r.data.audioVersion) setAudioVersion(r.data.audioVersion);
             setLastLrcReport(r.data);
+            setPostReviewSummary(null);
             if (!lyrics.trim() && r.data.plainLyrics) {
                 setLyrics(plainTextToHtml(r.data.plainLyrics));
             }
+            const reviewCnt = r.data.needsReviewCount ?? r.data.reviewIndices?.length ?? 0;
             const matchInfo =
                 r.data.mode === 'align' && typeof r.data.matchRate === 'number'
-                    ? `khớp trực tiếp ${r.data.matchedLines}/${r.data.totalLines} câu (${r.data.matchRate}%)`
-                    : `${r.data.segments} câu · AI tự nghe & ghi lời`;
+                    ? `chắc chắn ${r.data.alignedLines ?? r.data.matchedLines}/${r.data.totalLines} câu (${r.data.matchRate}%)${reviewCnt > 0 ? `, ${reviewCnt} câu cần duyệt` : ''}`
+                    : `${r.data.segments} câu · AI tự chép lời (cần kiểm duyệt)`;
             toast.success(
-                `Đã tạo LRC (${matchInfo}${r.data.model ? ` · model ${r.data.model}` : ''})`,
+                `Đã tạo LRC (${matchInfo}${r.data.aligner ? ` · ${r.data.aligner}` : r.data.model ? ` · ${r.data.model}` : ''})`,
                 6000
             );
             setWorkerStatus((prev) => ({
@@ -547,6 +576,7 @@ export function SongFormPage() {
                 return;
             }
             setLrcLyrics(text);
+            if (audio) setLrcForNewAudio(true);
             toast.success(`Đã nhập file ${file.name}`);
         };
         reader.readAsText(file, 'utf-8');
@@ -612,7 +642,13 @@ export function SongFormPage() {
         if (duration > 0) form.append('duration', String(duration));
         form.append('description', description);
         form.append('lyrics', lyrics);
-        form.append('lrcLyrics', lrcLyrics);
+        if (audio) {
+            form.append('lrcLyrics', lrcForNewAudio ? lrcLyrics : '');
+            if (lrcForNewAudio) form.append('lrcForNewAudio', 'true');
+        } else {
+            form.append('lrcLyrics', lrcLyrics);
+            if (isEdit) form.append('audioVersion', String(audioVersion));
+        }
         form.append('allowDownload', String(allowDownload));
         if (position) form.append('position', position);
         form.append('status', status);
@@ -819,7 +855,10 @@ export function SongFormPage() {
                                     type="button"
                                     className="btn btn-outline-primary btn-sm"
                                     disabled={!studioAudioUrl || generatingLrc}
-                                    onClick={() => setStudioOpen(true)}
+                                    onClick={() => {
+                                        setStudioReviewOnly(false);
+                                        setStudioOpen(true);
+                                    }}
                                     title="Mở Studio nghe nhạc để tinh chỉnh / nhấn Space căn từng câu"
                                 >
                                     <i className="fa-solid fa-stopwatch mr-1" />
@@ -874,13 +913,26 @@ export function SongFormPage() {
                                 <select
                                     className="form-control form-control-sm"
                                     style={{ width: 'auto' }}
+                                    value={lrcAligner}
+                                    disabled={generatingLrc || !alignWithLyrics}
+                                    onChange={(e) => setLrcAligner(e.target.value as LrcAlignerType)}
+                                    aria-label="Bộ căn lời"
+                                    title="CTC MMS-FA căn theo từng âm tiết tiếng Việt trên stem vocal, đánh dấu chính xác dòng thiếu/mơ hồ"
+                                >
+                                    <option value="ctc">Căn lời: CTC âm tiết TV (MMS-FA)</option>
+                                    <option value="whisper">Căn lời: Whisper DTW (stable-ts)</option>
+                                </select>
+
+                                <select
+                                    className="form-control form-control-sm"
+                                    style={{ width: 'auto' }}
                                     value={lrcModel}
                                     disabled={generatingLrc}
                                     onChange={(e) => setLrcModel(e.target.value)}
                                     aria-label="Model AI Whisper"
-                                    title="large-v3-turbo chính xác nhất cho tiếng Việt (tải ~830MB lần đầu)"
+                                    title="Dùng khi tự chép lời hoặc khi chọn bộ căn Whisper DTW"
                                 >
-                                    <option value="">Model AI: Mặc định ({workerStatus?.defaultModel || 'small'})</option>
+                                    <option value="">Whisper: Mặc định ({workerStatus?.defaultModel || 'small'})</option>
                                     <option value="small">small — Nhanh (~460MB)</option>
                                     <option value="large-v3-turbo">large-v3-turbo — Chuẩn tiếng Việt (~830MB)</option>
                                     <option value="medium">medium — Chính xác cao (~1.5GB)</option>
@@ -916,31 +968,59 @@ export function SongFormPage() {
                             )}
 
                             {lastLrcReport && !generatingLrc && (
-                                <div className="d-flex flex-wrap align-items-center justify-content-between mt-2 pt-2 border-top small">
+                                <div className="d-flex flex-wrap align-items-center justify-content-between mt-2 pt-2 border-top small" style={{ gap: 8 }}>
                                     <div className="text-muted">
-                                        {lastLrcReport.steps && lastLrcReport.steps.length > 0 ? (
-                                            <span>{lastLrcReport.steps.join(' → ')}</span>
-                                        ) : (
+                                        {lastLrcReport.mode === 'align' && typeof lastLrcReport.matchRate === 'number' ? (
                                             <span>
-                                                Model <b>{lastLrcReport.model || workerStatus?.model || 'small'}</b> · Khớp trực tiếp{' '}
-                                                <b>
-                                                    {lastLrcReport.matchedLines ?? lastLrcReport.segments}/
+                                                <b>Tự động ({lastLrcReport.aligner || lastLrcReport.model || 'ctc'})</b>: chắc chắn{' '}
+                                                <b className="text-success">
+                                                    {lastLrcReport.alignedLines ?? lastLrcReport.matchedLines}/
                                                     {lastLrcReport.totalLines ?? lastLrcReport.segments}
                                                 </b>{' '}
-                                                câu ({lastLrcReport.matchRate ?? 100}%)
+                                                ({lastLrcReport.matchRate}%)
+                                                {' · '}mơ hồ <b>{lastLrcReport.ambiguousLines ?? 0}</b>
+                                                {' · '}thiếu mốc <b className={(lastLrcReport.missingLines ?? 0) > 0 ? 'text-danger' : ''}>{lastLrcReport.missingLines ?? 0}</b>
+                                                {' · '}cần duyệt <b>{lastLrcReport.needsReviewRate ?? 0}%</b>
                                             </span>
+                                        ) : lastLrcReport.mode === 'transcribe' ? (
+                                            <span>
+                                                <b>Tự chép lời ({lastLrcReport.model || 'whisper'})</b>: {lastLrcReport.segments} câu
+                                                {' · '}chưa đối chiếu lời gốc (cần rà soát trong Studio)
+                                            </span>
+                                        ) : lastLrcReport.steps && lastLrcReport.steps.length > 0 ? (
+                                            <span>{lastLrcReport.steps.join(' → ')}</span>
+                                        ) : (
+                                            <span>Đã nạp {lastLrcReport.segments} câu LRC (nguồn ngoài — chưa đối chiếu âm học)</span>
+                                        )}
+                                        {postReviewSummary && (
+                                            <div className="text-success mt-1">
+                                                <i className="fa-solid fa-circle-check mr-1" />
+                                                <b>Sau duyệt Studio</b>: {postReviewSummary.stampedCount}/{postReviewSummary.totalLines} câu có mốc
+                                                {postReviewSummary.resolvedReviewCount > 0
+                                                    ? ` · đã duyệt ${postReviewSummary.resolvedReviewCount} câu`
+                                                    : ''}
+                                                {postReviewSummary.missingCount > 0
+                                                    ? ` · còn ${postReviewSummary.missingCount} câu thiếu mốc`
+                                                    : ' · không còn câu thiếu mốc'}
+                                            </div>
                                         )}
                                     </div>
-                                    {lastLrcReport.lowConfidenceIndices &&
-                                        lastLrcReport.lowConfidenceIndices.length > 0 &&
+                                    {((lastLrcReport.needsReviewCount ?? lastLrcReport.lowConfidenceIndices?.length ?? 0) > 0) &&
                                         studioAudioUrl && (
                                             <button
                                                 type="button"
                                                 className="btn btn-warning btn-sm py-0 px-2"
-                                                onClick={() => setStudioOpen(true)}
+                                                onClick={() => {
+                                                    setStudioReviewOnly(true);
+                                                    setStudioOpen(true);
+                                                }}
                                             >
                                                 <i className="fa-solid fa-sliders mr-1" />
-                                                Kiểm tra {lastLrcReport.lowConfidenceIndices.length} câu AI ước lượng trong Studio
+                                                Duyệt {lastLrcReport.needsReviewCount ?? lastLrcReport.lowConfidenceIndices?.length} dòng
+                                                {(lastLrcReport.missingLines ?? 0) > 0 || (lastLrcReport.ambiguousLines ?? 0) > 0
+                                                    ? ` (${lastLrcReport.missingLines ?? 0} thiếu · ${lastLrcReport.ambiguousLines ?? 0} mơ hồ)`
+                                                    : ''}{' '}
+                                                trong Studio
                                             </button>
                                         )}
                                 </div>
@@ -953,7 +1033,10 @@ export function SongFormPage() {
                             rows={6}
                             placeholder={'[00:05.00] Câu hát đầu tiên\n[00:12.50] Câu hát thứ hai'}
                             value={lrcLyrics}
-                            onChange={(e) => setLrcLyrics(e.target.value)}
+                            onChange={(e) => {
+                                setLrcLyrics(e.target.value);
+                                if (audio) setLrcForNewAudio(true);
+                            }}
                         />
                     </div>
                     <ImageUpload
@@ -1089,10 +1172,13 @@ export function SongFormPage() {
                         audioUrl={studioAudioUrl}
                         initialLyricsHtml={lyrics}
                         initialLrc={lrcLyrics}
-                        flaggedIndices={lastLrcReport?.lowConfidenceIndices}
-                        onApply={(nextLrc) => {
+                        flaggedIndices={lastLrcReport?.reviewIndices ?? lastLrcReport?.lowConfidenceIndices}
+                        lineReports={lastLrcReport?.lines}
+                        initialReviewOnly={studioReviewOnly}
+                        onApply={(nextLrc, reviewSummary) => {
                             setLrcLyrics(nextLrc);
-                            setLastLrcReport(null);
+                            if (audio) setLrcForNewAudio(true);
+                            if (reviewSummary) setPostReviewSummary(reviewSummary);
                             toast.success('Đã áp dụng LRC từ Studio!');
                         }}
                         onClose={() => setStudioOpen(false)}

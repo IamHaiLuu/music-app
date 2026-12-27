@@ -45,8 +45,13 @@ export const s3 = new S3Client({
     },
 });
 
-/** Policy public-read: chỉ cho phép GET object (không public ListBucket) */
-const publicReadPolicy = (): string =>
+/** Các thư mục công khai (ảnh bìa, avatar, logo); riêng `songs/` là lưu trữ riêng tư. */
+export const PUBLIC_MEDIA_PREFIXES: readonly MediaPrefix[] = ['covers/', 'avatars/', 'branding/'];
+
+export const isPrivatePrefix = (prefix: MediaPrefix): boolean => prefix === 'songs/';
+
+/** Policy public-read: chỉ mở GET object cho ảnh công khai, giữ `songs/` riêng tư (không ListBucket). */
+export const publicReadPolicy = (): string =>
     JSON.stringify({
         Version: '2012-10-17',
         Statement: [
@@ -54,7 +59,7 @@ const publicReadPolicy = (): string =>
                 Effect: 'Allow',
                 Principal: { AWS: ['*'] },
                 Action: ['s3:GetObject'],
-                Resource: [`arn:aws:s3:::${bucket}/*`],
+                Resource: PUBLIC_MEDIA_PREFIXES.map((p) => `arn:aws:s3:::${bucket}/${p}*`),
             },
         ],
     });
@@ -74,7 +79,7 @@ export const ensureBucket = async (): Promise<void> => {
         console.log(`[minio] Created bucket "${bucket}"`);
     }
     await s3.send(new PutBucketPolicyCommand({ Bucket: bucket, Policy: publicReadPolicy() }));
-    console.log(`[minio] Bucket "${bucket}" ready (public read) at ${publicUrl}`);
+    console.log(`[minio] Bucket "${bucket}" ready (public: covers/avatars/branding, private: songs) at ${publicUrl}`);
 };
 
 /** Readiness check: bucket truy cập được. */
@@ -156,7 +161,9 @@ export const uploadObject = async (file: UploadableFile, prefix: MediaPrefix): P
             Body: file.buffer,
             ContentType: contentType, // đúng Content-Type để <audio> stream + Range 206
             ContentLength: file.size,
-            CacheControl: 'public, max-age=31536000, immutable', // key là UUID nên cache vĩnh viễn an toàn
+            CacheControl: isPrivatePrefix(prefix)
+                ? 'private, no-store'
+                : 'public, max-age=31536000, immutable',
         })
     );
 
@@ -174,6 +181,37 @@ export const keyFromUrl = (url?: string | null): string | null => {
     } catch {
         return raw || null;
     }
+};
+
+export interface StreamedObject {
+    body: AsyncIterable<Uint8Array> | NodeJS.ReadableStream | undefined;
+    contentType: string;
+    contentLength?: number;
+    contentRange?: string;
+    acceptRanges?: string;
+    etag?: string;
+    statusCode: 200 | 206;
+}
+
+/** Stream 1 object (hỗ trợ Range → 206 Partial Content) trực tiếp từ MinIO mà không đệm toàn bộ vào RAM. */
+export const getObjectStream = async (key: string, range?: string): Promise<StreamedObject> => {
+    const res = await s3.send(
+        new GetObjectCommand({
+            Bucket: bucket,
+            Key: key,
+            ...(range ? { Range: range } : {}),
+        })
+    );
+    const hasRange = Boolean(res.ContentRange);
+    return {
+        body: res.Body as AsyncIterable<Uint8Array> | NodeJS.ReadableStream | undefined,
+        contentType: res.ContentType || 'audio/mpeg',
+        contentLength: typeof res.ContentLength === 'number' ? res.ContentLength : undefined,
+        contentRange: res.ContentRange,
+        acceptRanges: res.AcceptRanges || 'bytes',
+        etag: res.ETag,
+        statusCode: hasRange ? 206 : 200,
+    };
 };
 
 /** Tải toàn bộ bytes của 1 object từ MinIO (dùng cho xử lý LRC AI trên bài hát đã upload sẵn). */

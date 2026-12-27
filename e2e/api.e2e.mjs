@@ -109,18 +109,29 @@ async function main() {
 
     let m = await fetchMedia(song.avatar);
     check('Ảnh bìa tải qua nginx /media (public read)', m.status === 200 && m.headers.get('content-type') === 'image/png');
-    m = await fetchMedia(song.audio, { Range: 'bytes=0-1023' });
-    check('Audio qua nginx hỗ trợ Range → 206', m.status === 206 && m.size === 1024 && /bytes 0-1023\//.test(m.headers.get('content-range') || ''), m.headers.get('content-range'));
-    m = await fetchMedia(song.audio, { Range: `bytes=${audioBuf.length - 100}-` });
+    m = await fetchMedia(`/media/${song.audioKey}`);
+    check('Audio gốc /media/songs/* bị chặn truy cập trực tiếp (403)', m.status === 403, String(m.status));
+
+    const detailRes = await anon.req('GET', `/songs/${song.slug}`);
+    const clientAudioUrl = detailRes.json?.data?.song?.audio;
+    check('Client nhận URL phát audio có chữ ký ngắn hạn', typeof clientAudioUrl === 'string' && clientAudioUrl.includes('/api/v1/media/songs/'));
+    m = await fetchMedia(clientAudioUrl, { Range: 'bytes=0-1023' });
+    check('Audio có chữ ký hỗ trợ Range → 206', m.status === 206 && m.size === 1024 && /bytes 0-1023\//.test(m.headers.get('content-range') || ''), m.headers.get('content-range'));
+    m = await fetchMedia(clientAudioUrl, { Range: `bytes=${audioBuf.length - 100}-` });
     check('Tua tới cuối file → 206', m.status === 206 && m.size === 100);
+    await admin.req('PATCH', `/admin/songs/${song._id}/status/inactive`);
+    check('Ẩn bài hát → thu hồi ngay URL phát cũ (404)', (await fetchMedia(clientAudioUrl)).status === 404);
+    await admin.req('PATCH', `/admin/songs/${song._id}/status/active`);
     m = await fetch(BASE + '/media/');
     check('Không liệt kê được bucket (/media/ → 403/404)', [403, 404].includes(m.status), String(m.status));
 
-    const oldAudio = song.audio;
+    const oldAudioUrl = clientAudioUrl;
     r = await admin.req('PATCH', `/admin/songs/${song._id}`, form({ title: `E2E Song ${RUN} v2` }, { audio: [wav(1), 'v2.wav', 'audio/wav'] }), true);
     song = r.json?.data;
-    check('Sửa bài + thay audio', r.status === 200 && song.audio !== oldAudio);
-    check('Audio cũ đã bị xóa khỏi MinIO', [403, 404].includes((await fetchMedia(oldAudio)).status));
+    const detailV2 = await anon.req('GET', `/songs/${song.slug}`);
+    const clientAudioV2 = detailV2.json?.data?.song?.audio;
+    check('Sửa bài + thay audio', r.status === 200 && clientAudioV2 !== oldAudioUrl);
+    check('Link audio bản cũ không còn hợp lệ sau khi thay audio', [403, 404].includes((await fetchMedia(oldAudioUrl)).status));
 
     // ---------- Client ----------
     r = await anon.req('GET', '/search', undefined);
@@ -149,12 +160,12 @@ async function main() {
 
     // ---------- Xóa mềm vào thùng rác → khôi phục → xóa vĩnh viễn đồng bộ MinIO ----------
     r = await admin.req('DELETE', `/admin/songs/${song._id}`);
-    check('Xóa mềm bài hát vào thùng rác', r.status === 200);
+    check('Xóa mềm bài hát vào thùng rác → thu hồi ngay URL phát (404)', r.status === 200 && (await fetchMedia(clientAudioV2)).status === 404);
     r = await admin.req('POST', `/admin/trash/songs/${song._id}/restore`);
-    check('Khôi phục bài hát từ thùng rác', r.status === 200 && (await fetchMedia(song.audio)).status === 200);
+    check('Khôi phục bài hát từ thùng rác', r.status === 200 && (await fetchMedia(clientAudioV2)).status === 200);
     r = await admin.req('DELETE', `/admin/songs/${song._id}`);
     r = await admin.req('DELETE', `/admin/trash/songs/${song._id}/permanent`);
-    check('Xóa vĩnh viễn → audio + cover bị xóa khỏi MinIO', r.status === 200 && [403, 404].includes((await fetchMedia(song.audio)).status) && [403, 404].includes((await fetchMedia(song.avatar)).status));
+    check('Xóa vĩnh viễn → audio + cover bị xóa khỏi MinIO', r.status === 200 && [403, 404].includes((await fetchMedia(clientAudioV2)).status) && [403, 404].includes((await fetchMedia(song.avatar)).status));
 
     for (const fn of cleanup.reverse()) await fn().catch(() => undefined);
     // Dọn thùng rác test để không để lại rác

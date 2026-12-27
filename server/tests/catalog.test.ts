@@ -48,7 +48,8 @@ describe('Admin catalog, MinIO, Referential Integrity & Trash', () => {
         const song = res.body.data;
         assert.ok(song.coverKey.startsWith('covers/'));
         assert.ok(song.audioKey.startsWith('songs/'));
-        assert.equal(song.audio, `http://media.test/music-app/${song.audioKey}`);
+        assert.match(song.audio, /^\/api\/v1\/media\/songs\/[^/]+\/audio\?.*scope=admin.*sig=/);
+        assert.equal(song.audioVersion, 1);
         assert.ok(uploadedKeys().includes(song.audioKey));
 
         // Không thể xóa topic/singer khi đang có bài hát tham chiếu

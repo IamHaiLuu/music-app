@@ -35,12 +35,80 @@ import type {
 } from '../../../../types/api';
 
 const publicUser = (user: { toObject: () => Record<string, unknown> }) => {
-    const { password, tokenUser, verifyToken, verifyTokenExpiresAt, ...rest } = user.toObject();
+    const { password, tokenUser, verifyToken, verifyTokenExpiresAt, googleId, ...rest } = user.toObject();
     void password;
     void tokenUser;
     void verifyToken;
     void verifyTokenExpiresAt;
-    return rest;
+    return {
+        ...rest,
+        googleLinked: typeof googleId === 'string' && googleId.trim().length > 0,
+    };
+};
+
+interface VerifiedGoogleToken {
+    googleId: string;
+    email: string;
+    name?: string;
+    picture?: string;
+}
+
+const VALID_GOOGLE_ISSUERS = new Set(['https://accounts.google.com', 'accounts.google.com']);
+
+const verifyGoogleIdToken = async (rawToken: unknown): Promise<VerifiedGoogleToken> => {
+    if (!env.googleClientId) {
+        throw new ApiError(503, 'Đăng nhập Google chưa được cấu hình (thiếu GOOGLE_CLIENT_ID trên server)');
+    }
+    const idToken = typeof rawToken === 'string' ? rawToken.trim() : '';
+    if (!idToken) throw new ApiError(400, 'Thiếu Google ID token');
+
+    const verifyRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`, {
+        signal: AbortSignal.timeout(10_000),
+    });
+    if (!verifyRes.ok) throw new ApiError(401, 'Token Google không hợp lệ hoặc đã hết hạn');
+
+    const payload = (await verifyRes.json()) as {
+        aud?: string;
+        iss?: string;
+        exp?: string | number;
+        sub?: string;
+        email?: string;
+        email_verified?: string | boolean;
+        name?: string;
+        picture?: string;
+    };
+    if (
+        payload.aud !== env.googleClientId ||
+        (payload.iss && !VALID_GOOGLE_ISSUERS.has(payload.iss)) ||
+        !payload.email ||
+        typeof payload.email !== 'string' ||
+        !payload.sub ||
+        typeof payload.sub !== 'string'
+    ) {
+        throw new ApiError(401, 'Xác thực Google không khớp ứng dụng');
+    }
+    if (payload.exp !== undefined) {
+        const expSec = Number(payload.exp);
+        if (!Number.isFinite(expSec) || expSec * 1000 <= Date.now()) {
+            throw new ApiError(401, 'Token Google đã hết hạn');
+        }
+    }
+    if (payload.email_verified !== true && payload.email_verified !== 'true') {
+        throw new ApiError(401, 'Email Google chưa được xác thực');
+    }
+
+    const googleId = payload.sub.trim();
+    const email = normalizeEmail(payload.email);
+    if (!googleId || !email) {
+        throw new ApiError(401, 'Thông tin xác thực Google không hợp lệ');
+    }
+
+    return {
+        googleId,
+        email,
+        name: typeof payload.name === 'string' ? payload.name.trim() : undefined,
+        picture: typeof payload.picture === 'string' ? payload.picture.trim() : undefined,
+    };
 };
 
 const RESET_COOKIE_PATH = '/api/v1/auth/password';
@@ -156,78 +224,154 @@ export const authConfig = async (_req: Request, res: Response) => {
     ok(res, { googleClientId: env.googleClientId });
 };
 
-// [POST] /api/v1/auth/google  body: { idToken }
+// [POST] /api/v1/auth/google  body: { idToken, password? }
 export const googleLogin = async (req: Request, res: Response) => {
-    if (!env.googleClientId) {
-        throw new ApiError(503, 'Đăng nhập Google chưa được cấu hình (thiếu GOOGLE_CLIENT_ID trên server)');
-    }
-    const idToken = String(req.body?.idToken || '').trim();
-    if (!idToken) throw new ApiError(400, 'Thiếu Google ID token');
+    const { googleId, email, name, picture } = await verifyGoogleIdToken(req.body?.idToken);
 
-    const verifyRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`, {
-        signal: AbortSignal.timeout(10_000),
-    });
-    if (!verifyRes.ok) throw new ApiError(401, 'Token Google không hợp lệ hoặc đã hết hạn');
-
-    const payload = (await verifyRes.json()) as {
-        aud?: string;
-        sub?: string;
-        email?: string;
-        email_verified?: string | boolean;
-        name?: string;
-        picture?: string;
-    };
-    if (payload.aud !== env.googleClientId || !payload.email || !payload.sub) {
-        throw new ApiError(401, 'Xác thực Google không khớp ứng dụng');
-    }
-    // Bắt buộc email Google đã xác thực → không liên kết/tạo tài khoản theo email chưa được chứng minh sở hữu
-    if (payload.email_verified !== true && payload.email_verified !== 'true') {
-        throw new ApiError(401, 'Email Google chưa được xác thực');
-    }
-
-    const email = normalizeEmail(payload.email);
-    const googleId = String(payload.sub);
+    // 1. Luôn ưu tiên định danh bền vững theo Google sub (googleId)
     let user = await User.findOne({ googleId, deleted: false });
-    if (!user) {
-        user = await User.findOne({ email, deleted: false });
-        // Tài khoản đã gắn với một Google ID khác → không ghi đè
-        if (user && user.googleId && user.googleId !== googleId) {
-            throw new ApiError(409, 'Email này đã được liên kết với một tài khoản Google khác');
-        }
+    if (user) {
+        if (user.status === 'inactive') throw new ApiError(403, 'Tài khoản đã bị khóa');
+        const sessionToken = generate.generateRandomString(32);
+        const update: Record<string, unknown> = {
+            tokenUser: sessionToken,
+            ...(!user.avatar && picture ? { avatar: picture } : {}),
+        };
+        await User.updateOne({ _id: user._id }, update, { timestamps: false });
+        await createUserSession(String(user._id), sessionToken, req);
+        res.cookie(USER_COOKIE, sessionToken, authCookieOptions());
+        const updated = (await User.findById(user._id)) || user;
+        ok(res, publicUser(updated), 'Đăng nhập bằng Google thành công');
+        return;
     }
-    if (user && user.status === 'inactive') throw new ApiError(403, 'Tài khoản đã bị khóa');
 
-    const sessionToken = generate.generateRandomString(32);
-    if (!user) {
+    // 2. Chưa có tài khoản gắn googleId → kiểm tra xem email đã tồn tại trong hệ thống chưa
+    const existing = await User.findOne({ email, deleted: false });
+    if (!existing) {
+        const sessionToken = generate.generateRandomString(32);
         user = await new User({
-            fullName: payload.name || email.split('@')[0],
+            fullName: name || email.split('@')[0],
             email,
             googleId,
-            avatar: payload.picture,
-            password: await hashPassword(generate.generateRandomString(24)),
+            avatar: picture,
+            password: await hashPassword(generate.generateRandomString(32)),
             tokenUser: sessionToken,
             emailVerified: true,
             status: 'active',
         }).save();
-    } else {
-        const update: Record<string, unknown> = {
-            googleId,
-            tokenUser: sessionToken,
-            emailVerified: true,
-            ...(!user.avatar && payload.picture ? { avatar: payload.picture } : {}),
-        };
-        // Liên kết theo email với tài khoản local CHƯA xác thực email (có thể do kẻ gian đăng ký trước):
-        // vô hiệu hóa mật khẩu cũ + thu hồi toàn bộ phiên trước khi liên kết.
-        if (!user.googleId && !user.emailVerified) {
-            update.password = await hashPassword(generate.generateRandomString(32));
-            await revokeAllUserSessions(String(user._id));
-        }
-        await User.updateOne({ _id: user._id }, update, { timestamps: false });
+        await createUserSession(String(user._id), sessionToken, req);
+        res.cookie(USER_COOKIE, sessionToken, authCookieOptions());
+        ok(res, publicUser(user), 'Đăng nhập bằng Google thành công');
+        return;
     }
 
-    await createUserSession(String(user._id), sessionToken, req);
+    // Tài khoản đã gắn với một Google ID khác → không ghi đè
+    if (existing.googleId && existing.googleId !== googleId) {
+        throw new ApiError(409, 'Email này đã được liên kết với một tài khoản Google khác');
+    }
+
+    // [Security] Không tự liên kết theo email trùng (email bên thứ ba có thể không chứng minh quyền sở hữu hiện tại).
+    // Bắt buộc xác thực lại mật khẩu của tài khoản hiện có (hoặc đăng nhập rồi liên kết trong Cài đặt tài khoản).
+    const confirmPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!confirmPassword) {
+        throw new ApiError(
+            409,
+            'Email này đã có tài khoản trên hệ thống. Vui lòng nhập mật khẩu hiện có để xác nhận liên kết với Google, hoặc đăng nhập rồi liên kết trong trang Tài khoản.',
+            { code: 'GOOGLE_LINK_REQUIRED', email }
+        );
+    }
+
+    if (!(await verifyPassword(confirmPassword, existing.password))) {
+        throw new ApiError(401, 'Mật khẩu xác nhận không đúng, không thể liên kết tài khoản Google', {
+            password: 'Mật khẩu xác nhận không đúng',
+        });
+    }
+    if (existing.status === 'inactive') throw new ApiError(403, 'Tài khoản đã bị khóa');
+
+    const sessionToken = generate.generateRandomString(32);
+    const linkUpdate: Record<string, unknown> = {
+        googleId,
+        tokenUser: sessionToken,
+        ...(!existing.avatar && picture ? { avatar: picture } : {}),
+    };
+    if (isLegacyHash(existing.password)) {
+        linkUpdate.password = await hashPassword(confirmPassword);
+    }
+    const linked = await User.findOneAndUpdate(
+        {
+            _id: existing._id,
+            deleted: false,
+            status: 'active',
+            $or: [{ googleId: { $exists: false } }, { googleId: null }, { googleId: '' }],
+        },
+        { $set: linkUpdate },
+        { new: true, timestamps: false }
+    );
+    if (!linked) {
+        throw new ApiError(409, 'Tài khoản này đã thay đổi hoặc đã liên kết Google trước đó, vui lòng thử lại');
+    }
+
+    await createUserSession(String(linked._id), sessionToken, req);
     res.cookie(USER_COOKIE, sessionToken, authCookieOptions());
-    ok(res, publicUser(user), 'Đăng nhập bằng Google thành công');
+    ok(res, publicUser(linked), 'Đã xác thực và liên kết tài khoản Google thành công');
+};
+
+// [POST] /api/v1/auth/google/link 🔒  body: { idToken, currentPassword }
+export const linkGoogle = async (req: Request, res: Response) => {
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    if (!currentPassword) {
+        throw new ApiError(400, 'Vui lòng nhập mật khẩu hiện tại để xác nhận liên kết Google', {
+            currentPassword: 'Bắt buộc nhập mật khẩu hiện tại',
+        });
+    }
+
+    const user = await User.findOne({ _id: res.locals.user._id, deleted: false });
+    if (!user) throw new ApiError(404, 'Không tìm thấy tài khoản');
+    if (user.status === 'inactive') throw new ApiError(403, 'Tài khoản đã bị khóa');
+
+    if (!(await verifyPassword(currentPassword, user.password))) {
+        throw new ApiError(401, 'Mật khẩu hiện tại không đúng', {
+            currentPassword: 'Mật khẩu hiện tại không đúng',
+        });
+    }
+
+    const { googleId, picture } = await verifyGoogleIdToken(req.body?.idToken);
+
+    if (user.googleId) {
+        if (user.googleId === googleId) {
+            ok(res, publicUser(user), 'Tài khoản Google này đã được liên kết sẵn');
+            return;
+        }
+        throw new ApiError(409, 'Tài khoản của bạn đã liên kết với một tài khoản Google khác');
+    }
+
+    const inUse = await User.exists({ googleId, deleted: false, _id: { $ne: user._id } });
+    if (inUse) {
+        throw new ApiError(409, 'Tài khoản Google này đã được liên kết với một tài khoản khác');
+    }
+
+    const update: Record<string, unknown> = {
+        googleId,
+        ...(!user.avatar && picture ? { avatar: picture } : {}),
+    };
+    if (isLegacyHash(user.password)) {
+        update.password = await hashPassword(currentPassword);
+    }
+
+    const updated = await User.findOneAndUpdate(
+        {
+            _id: user._id,
+            deleted: false,
+            $or: [{ googleId: { $exists: false } }, { googleId: null }, { googleId: '' }],
+        },
+        { $set: update },
+        { new: true }
+    );
+    if (!updated) {
+        throw new ApiError(409, 'Tài khoản đã được liên kết trước đó, vui lòng tải lại trang');
+    }
+
+    ok(res, publicUser(updated), 'Đã liên kết tài khoản Google thành công');
 };
 
 // [GET] /api/v1/auth/sessions 🔒
@@ -352,7 +496,7 @@ export const resetPassword = async (req: Request<unknown, unknown, ResetPassword
 
 // [GET] /api/v1/auth/me
 export const me = async (req: Request, res: Response) => {
-    ok(res, res.locals.user || null);
+    ok(res, res.locals.user ? publicUser(res.locals.user) : null);
 };
 
 // [PATCH] /api/v1/auth/me 🔒  (user tự sửa hồ sơ: fullName, phone, avatar, removeAvatar)

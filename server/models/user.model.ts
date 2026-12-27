@@ -34,5 +34,13 @@ const userSchema = new mongoose.Schema({
     timestamps: true
 });
 
+userSchema.index(
+    { googleId: 1 },
+    {
+        unique: true,
+        partialFilterExpression: { googleId: { $type: 'string', $gt: '' }, deleted: false },
+    }
+);
+
 const User = mongoose.model('User', userSchema, 'users');
 export default User;

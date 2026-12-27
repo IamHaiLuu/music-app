@@ -1,9 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { LrcLineReport, LrcLineStatus } from '@shared/types/api';
 import { formatTime } from '../../contexts/PlayerContext';
 
 export interface LrcStudioLine {
+    lineId: number;
     text: string;
     time: number | null;
+    status?: LrcLineStatus | 'reviewed';
+    confidence?: number;
+    reason?: string | null;
+}
+
+export interface LrcReviewSummary {
+    totalLines: number;
+    stampedCount: number;
+    missingCount: number;
+    remainingReviewCount: number;
+    resolvedReviewCount: number;
 }
 
 interface Props {
@@ -11,11 +24,28 @@ interface Props {
     initialLyricsHtml?: string;
     initialLrc?: string;
     flaggedIndices?: number[];
-    onApply: (lrc: string) => void;
+    lineReports?: LrcLineReport[];
+    initialReviewOnly?: boolean;
+    onApply: (lrc: string, reviewSummary?: LrcReviewSummary) => void;
     onClose: () => void;
 }
 
 const LRC_LINE_RE = /^\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)$/;
+
+const REASON_LABELS: Record<string, string> = {
+    no_alignable_syllables: 'Dòng không có âm tiết để căn',
+    audio_too_short_or_unaligned: 'Âm thanh quá ngắn hoặc không khớp được',
+    no_clear_vocal_signal: 'Không có tín hiệu giọng hát rõ trên stem vocal',
+    leading_syllable_weak: 'Âm tiết đầu yếu — đã tạm lấy mốc từ âm tiết rõ đầu tiên',
+    low_confidence: 'Độ tin cậy CTC thấp hơn ngưỡng chuẩn',
+    partial_vocal_signal: 'Chỉ một phần âm tiết có tín hiệu giọng hát rõ',
+    stretched_syllable: 'Âm tiết bị kéo giãn bất thường',
+    non_monotonic_overlap: 'Mốc thời gian chồng lấn với câu trước',
+    segment_unmatched: 'Không ghép được câu này vào phân đoạn âm thanh',
+    no_word_timestamps: 'Không trích xuất được mốc từng từ',
+    unverified_asr: 'AI tự chép lời (chưa đối chiếu lời chuẩn)',
+    unverified_asr_low_conf: 'AI tự chép lời với độ tin cậy thấp',
+};
 
 export function formatLrcTimestamp(seconds: number): string {
     const safe = Math.max(0, seconds);
@@ -39,7 +69,22 @@ export function stripHtmlToPlainLines(html: string): string[] {
         .filter(Boolean);
 }
 
-function parseInitialLines(initialLrc?: string, initialLyricsHtml?: string): LrcStudioLine[] {
+function parseInitialLines(
+    initialLrc?: string,
+    initialLyricsHtml?: string,
+    lineReports?: LrcLineReport[]
+): LrcStudioLine[] {
+    if (lineReports && lineReports.length > 0) {
+        return lineReports.map((r, idx) => ({
+            lineId: typeof r.lineId === 'number' ? r.lineId : idx,
+            text: r.text,
+            time: typeof r.startSec === 'number' && Number.isFinite(r.startSec) ? r.startSec : null,
+            status: r.status,
+            confidence: r.confidence,
+            reason: r.reason ?? null,
+        }));
+    }
+
     if (initialLrc?.trim()) {
         const result: LrcStudioLine[] = [];
         for (const raw of initialLrc.split(/\r?\n/)) {
@@ -52,16 +97,26 @@ function parseInitialLines(initialLrc?: string, initialLyricsHtml?: string): Lrc
                 const secs = Number(m[2]);
                 const frac = m[3] ? Number(m[3].padEnd(3, '0')) / 1000 : 0;
                 const text = m[4].trim();
-                if (text) result.push({ text, time: mins * 60 + secs + frac });
+                if (text) result.push({ lineId: result.length, text, time: mins * 60 + secs + frac });
             } else {
-                result.push({ text: line, time: null });
+                result.push({ lineId: result.length, text: line, time: null, status: 'missing' });
             }
         }
         if (result.length > 0) return result;
     }
 
     const plain = stripHtmlToPlainLines(initialLyricsHtml || '');
-    return plain.map((text) => ({ text, time: null }));
+    return plain.map((text, idx) => ({ lineId: idx, text, time: null, status: 'missing' }));
+}
+
+function computeInitialFlagged(lines: LrcStudioLine[], flaggedIndices?: number[]): Set<number> {
+    const s = new Set<number>(flaggedIndices || []);
+    lines.forEach((line, idx) => {
+        if (line.time === null || line.status === 'missing' || line.status === 'ambiguous') {
+            s.add(idx);
+        }
+    });
+    return s;
 }
 
 export function LrcStudioModal({
@@ -69,22 +124,24 @@ export function LrcStudioModal({
     initialLyricsHtml,
     initialLrc,
     flaggedIndices,
+    lineReports,
+    initialReviewOnly,
     onApply,
     onClose,
 }: Props) {
-    const [lines, setLines] = useState<LrcStudioLine[]>(() => parseInitialLines(initialLrc, initialLyricsHtml));
-    const [mode, setMode] = useState<'sync' | 'edit'>(() =>
-        parseInitialLines(initialLrc, initialLyricsHtml).length > 0 ? 'sync' : 'edit'
+    const [initialLines] = useState<LrcStudioLine[]>(() => parseInitialLines(initialLrc, initialLyricsHtml, lineReports));
+    const [lines, setLines] = useState<LrcStudioLine[]>(() => initialLines);
+    const [mode, setMode] = useState<'sync' | 'edit'>(() => (initialLines.length > 0 ? 'sync' : 'edit'));
+    const [rawDraft, setRawDraft] = useState(() => initialLines.map((l) => l.text).join('\n'));
+    const [initialFlaggedCount] = useState<number>(() => computeInitialFlagged(initialLines, flaggedIndices).size);
+    const [flagged, setFlagged] = useState<Set<number>>(() => computeInitialFlagged(initialLines, flaggedIndices));
+    const [reviewOnly, setReviewOnly] = useState<boolean>(
+        () => Boolean(initialReviewOnly) && computeInitialFlagged(initialLines, flaggedIndices).size > 0
     );
-    const [rawDraft, setRawDraft] = useState(() =>
-        parseInitialLines(initialLrc, initialLyricsHtml)
-            .map((l) => l.text)
-            .join('\n')
-    );
-    const [flagged, setFlagged] = useState<Set<number>>(() => new Set(flaggedIndices || []));
-    const [activeIndex, setActiveIndex] = useState(() =>
-        flaggedIndices && flaggedIndices.length > 0 ? flaggedIndices[0] : 0
-    );
+    const [activeIndex, setActiveIndex] = useState(() => {
+        const initFlags = [...computeInitialFlagged(initialLines, flaggedIndices)].sort((a, b) => a - b);
+        return initFlags.length > 0 ? initFlags[0] : 0;
+    });
     const [shiftScope, setShiftScope] = useState<'all' | 'fromActive'>('all');
     const [playing, setPlaying] = useState(false);
     const [currentTime, setCurrentTime] = useState(0);
@@ -130,31 +187,68 @@ export function LrcStudioModal({
         });
     }, []);
 
+    /** Tìm mốc nghe hợp lý cho 1 câu: nếu đã có mốc thì lùi 1.5s, nếu thiếu mốc thì nhảy về mốc câu gần nhất trước đó. */
+    const seekForLineContext = useCallback(
+        (targetIdx: number, list: LrcStudioLine[]) => {
+            const target = list[targetIdx];
+            if (!target) return;
+            if (target.time !== null) {
+                seekTo(Math.max(0, target.time - 1.5));
+                return;
+            }
+            for (let j = targetIdx - 1; j >= 0; j--) {
+                if (list[j].time !== null) {
+                    seekTo(Math.max(0, list[j].time!));
+                    return;
+                }
+            }
+            seekTo(0);
+        },
+        [seekTo]
+    );
+
     const stampActiveLine = useCallback(
         (advance = true) => {
             const el = audioRef.current;
             if (!el || lines.length === 0) return;
             const now = Math.max(0, el.currentTime);
-            setLines((prev) => prev.map((item, idx) => (idx === activeIndex ? { ...item, time: now } : item)));
+            setLines((prev) =>
+                prev.map((item, idx) => (idx === activeIndex ? { ...item, time: now, status: 'reviewed' } : item))
+            );
             clearFlag(activeIndex);
             if (advance) {
-                setActiveIndex((idx) => Math.min(lines.length - 1, idx + 1));
+                if (reviewOnly) {
+                    const remaining = [...flagged].filter((i) => i !== activeIndex).sort((a, b) => a - b);
+                    const nextFlag = remaining.find((i) => i > activeIndex) ?? remaining[0];
+                    if (nextFlag !== undefined) setActiveIndex(nextFlag);
+                } else {
+                    setActiveIndex((idx) => Math.min(lines.length - 1, idx + 1));
+                }
             }
         },
-        [activeIndex, lines.length, clearFlag]
+        [activeIndex, lines.length, clearFlag, reviewOnly, flagged]
     );
 
     const adjustLineTime = (idx: number, delta: number) => {
         setLines((prev) =>
             prev.map((item, i) =>
-                i === idx && item.time !== null ? { ...item, time: Math.max(0, item.time + delta) } : item
+                i === idx && item.time !== null
+                    ? { ...item, time: Math.max(0, item.time + delta), status: 'reviewed' }
+                    : item
             )
         );
         clearFlag(idx);
     };
 
+    const approveLineAsIs = (idx: number) => {
+        if (lines[idx]?.time === null) return;
+        setLines((prev) => prev.map((item, i) => (i === idx ? { ...item, status: 'reviewed' } : item)));
+        clearFlag(idx);
+    };
+
     const clearLineTime = (idx: number) => {
-        setLines((prev) => prev.map((item, i) => (i === idx ? { ...item, time: null } : item)));
+        setLines((prev) => prev.map((item, i) => (i === idx ? { ...item, time: null, status: 'missing' } : item)));
+        setFlagged((prev) => new Set(prev).add(idx));
     };
 
     const shiftLines = (delta: number) => {
@@ -166,46 +260,17 @@ export function LrcStudioModal({
         );
     };
 
-    /** Nội suy các câu chưa có mốc nằm giữa những câu đã đóng dấu (chia tỷ lệ theo số từ). */
-    const interpolateMissing = () => {
-        setLines((prev) => {
-            const known = prev
-                .map((l, idx) => (l.time !== null ? { idx, time: l.time } : null))
-                .filter((x): x is { idx: number; time: number } => x !== null);
-            if (known.length === 0) return prev;
-            const next = prev.map((l) => ({ ...l }));
-            const weight = (text: string) => Math.max(1, text.trim().split(/\s+/).filter(Boolean).length);
-
-            for (let k = 0; k < known.length - 1; k++) {
-                const a = known[k];
-                const b = known[k + 1];
-                if (b.idx - a.idx <= 1) continue;
-                let totalW = 0;
-                for (let i = a.idx; i < b.idx; i++) totalW += weight(next[i].text);
-                let acc = weight(next[a.idx].text);
-                for (let i = a.idx + 1; i < b.idx; i++) {
-                    next[i].time = a.time + ((b.time - a.time) * acc) / Math.max(1, totalW);
-                    acc += weight(next[i].text);
-                }
-            }
-            return next;
-        });
-    };
-
     const jumpToNextFlagged = () => {
         const sorted = [...flagged].sort((a, b) => a - b);
         if (sorted.length === 0) return;
         const nextIdx = sorted.find((i) => i > activeIndex) ?? sorted[0];
         setActiveIndex(nextIdx);
-        const t = lines[nextIdx]?.time;
-        if (t !== null && t !== undefined) {
-            seekTo(Math.max(0, t - 1.5));
-        }
+        seekForLineContext(nextIdx, lines);
     };
 
     const resetAllTimes = () => {
-        setLines((prev) => prev.map((item) => ({ ...item, time: null })));
-        setFlagged(new Set());
+        setLines((prev) => prev.map((item) => ({ ...item, time: null, status: 'missing' })));
+        setFlagged(new Set(lines.map((_, i) => i)));
         setActiveIndex(0);
     };
 
@@ -214,13 +279,15 @@ export function LrcStudioModal({
             .split(/\r?\n/)
             .map((l) => l.trim())
             .filter(Boolean);
-        setLines((prev) =>
-            nextTexts.map((text, idx) => {
-                if (prev[idx]?.text === text) return prev[idx];
-                const match = prev.find((p) => p.text === text && p.time !== null);
-                return { text, time: match ? match.time : null };
-            })
-        );
+        const rebuilt: LrcStudioLine[] = nextTexts.map((text, idx) => {
+            if (lines[idx]?.text === text) return { ...lines[idx], lineId: idx };
+            const match = lines.find((p) => p.text === text && p.time !== null);
+            return match
+                ? { ...match, lineId: idx }
+                : { lineId: idx, text, time: null, status: 'missing' as const };
+        });
+        setLines(rebuilt);
+        setFlagged(computeInitialFlagged(rebuilt));
         setActiveIndex(0);
         setMode('sync');
     };
@@ -256,11 +323,15 @@ export function LrcStudioModal({
                 setLines((prev) => {
                     const cur = prev[activeIndex];
                     if (cur && cur.time !== null) {
-                        return prev.map((item, i) => (i === activeIndex ? { ...item, time: null } : item));
+                        return prev.map((item, i) =>
+                            i === activeIndex ? { ...item, time: null, status: 'missing' } : item
+                        );
                     }
                     return prev;
                 });
-                if (lines[activeIndex]?.time === null && activeIndex > 0) {
+                if (lines[activeIndex]?.time !== null) {
+                    setFlagged((prev) => new Set(prev).add(activeIndex));
+                } else if (activeIndex > 0) {
                     setActiveIndex((idx) => Math.max(0, idx - 1));
                 }
             } else if (e.key === 'Escape') {
@@ -272,13 +343,23 @@ export function LrcStudioModal({
     }, [mode, activeIndex, lines, stampActiveLine, seekBy, onClose]);
 
     const stampedCount = lines.filter((l) => l.time !== null).length;
-    const unstampedCount = lines.length - stampedCount;
+    const missingCount = lines.length - stampedCount;
+    const visibleEntries = lines
+        .map((line, idx) => ({ line, idx }))
+        .filter(({ idx }) => !reviewOnly || flagged.has(idx));
 
     const handleApply = () => {
         const output = lines
             .map((l) => (l.time !== null ? `${formatLrcTimestamp(l.time)} ${l.text}` : l.text))
             .join('\n');
-        onApply(output);
+        const resolvedReviewCount = Math.max(0, initialFlaggedCount - flagged.size);
+        onApply(output, {
+            totalLines: lines.length,
+            stampedCount,
+            missingCount,
+            remainingReviewCount: flagged.size,
+            resolvedReviewCount,
+        });
         onClose();
     };
 
@@ -297,20 +378,23 @@ export function LrcStudioModal({
                     <div className="d-flex flex-wrap align-items-center" style={{ gap: 6 }}>
                         <strong>
                             <i className="fa-solid fa-wave-square mr-2 text-primary" />
-                            Studio căn LRC (Tap-to-Sync)
+                            Studio căn & duyệt LRC
                         </strong>
                         <span className="badge badge-info">
-                            {stampedCount}/{lines.length} câu đã có mốc
+                            {stampedCount}/{lines.length} câu có mốc
                         </span>
+                        {missingCount > 0 && (
+                            <span className="badge badge-danger">{missingCount} thiếu mốc</span>
+                        )}
                         {flagged.size > 0 && (
                             <button
                                 type="button"
                                 className="btn btn-warning btn-sm py-0 px-2"
                                 onClick={jumpToNextFlagged}
-                                title="Nhảy tới câu AI ước lượng và lùi nhạc 1.5s để nghe kiểm tra"
+                                title="Nhảy tới câu thiếu mốc hoặc mơ hồ tiếp theo và tua nhạc về đúng ngữ cảnh"
                             >
                                 <i className="fa-solid fa-triangle-exclamation mr-1" />
-                                {flagged.size} câu cần kiểm tra (Nhảy tới)
+                                {flagged.size} câu cần duyệt (Nhảy tới)
                             </button>
                         )}
                     </div>
@@ -368,7 +452,7 @@ export function LrcStudioModal({
                                     className={`btn ${mode === 'sync' ? 'btn-info' : 'btn-outline-info'}`}
                                     onClick={() => (mode === 'edit' ? switchToSync() : undefined)}
                                 >
-                                    Căn mốc
+                                    Căn & duyệt mốc
                                 </button>
                                 <button
                                     type="button"
@@ -384,7 +468,7 @@ export function LrcStudioModal({
                     {mode === 'edit' ? (
                         <div>
                             <p className="small text-muted mb-2">
-                                Dán hoặc chỉnh sửa lời bài hát (mỗi câu một dòng), sau đó bấm <b>Chuyển sang căn mốc</b>.
+                                Dán hoặc chỉnh sửa lời bài hát chuẩn (mỗi câu một dòng), sau đó bấm <b>Chuyển sang căn mốc</b>.
                             </p>
                             <textarea
                                 className="form-control"
@@ -417,16 +501,23 @@ export function LrcStudioModal({
                                         <i className="fa-solid fa-stopwatch mr-1" />
                                         Đóng dấu câu #{activeIndex + 1} (Space)
                                     </button>
-                                    {unstampedCount > 0 && stampedCount >= 2 && (
+                                    <div className="btn-group btn-group-sm" role="group" aria-label="Bộ lọc câu hát">
                                         <button
                                             type="button"
-                                            className="btn btn-outline-info btn-sm"
-                                            onClick={interpolateMissing}
-                                            title="Tự điền mốc giờ cho các câu trống nằm giữa các câu đã đóng dấu"
+                                            className={`btn ${!reviewOnly ? 'btn-secondary' : 'btn-outline-secondary'}`}
+                                            onClick={() => setReviewOnly(false)}
                                         >
-                                            Nội suy {unstampedCount} câu trống
+                                            Tất cả ({lines.length})
                                         </button>
-                                    )}
+                                        <button
+                                            type="button"
+                                            className={`btn ${reviewOnly ? 'btn-warning' : 'btn-outline-warning'}`}
+                                            disabled={flagged.size === 0 && !reviewOnly}
+                                            onClick={() => setReviewOnly(true)}
+                                        >
+                                            Cần duyệt ({flagged.size})
+                                        </button>
+                                    </div>
                                 </div>
 
                                 <div className="d-flex flex-wrap align-items-center" style={{ gap: 4 }}>
@@ -463,43 +554,60 @@ export function LrcStudioModal({
                             </div>
 
                             <div className="small text-muted mb-2">
-                                Mẹo: Bấm <b>Phát nhạc</b>, nghe đến câu nào bấm <b>Space</b> để gắn mốc và nhảy câu tiếp. Dùng{' '}
-                                <b>↑/↓</b> chọn câu, <b>←/→</b> tua 2 giây, <b>Backspace</b> xóa mốc. Có thể chọn{' '}
-                                <b>Dịch từ #{activeIndex + 1} trở đi</b> nếu chỉ lệch từ một đoạn giữa bài.
+                                Mẹo: Bấm <b>Phát nhạc</b>, nghe đến câu nào bấm <b>Space</b> để gắn mốc chính xác (worker không còn tự cộng giây cho câu thiếu). Dùng{' '}
+                                <b>↑/↓</b> chọn câu, <b>←/→</b> tua 2 giây, <b>Backspace</b> xóa mốc.
                             </div>
 
                             <div className="lrc-studio__list">
-                                {lines.length === 0 ? (
+                                {visibleEntries.length === 0 ? (
                                     <div className="text-center text-muted py-4">
-                                        Chưa có câu hát nào. Chuyển sang tab <b>Sửa danh sách câu</b> để dán lời bài hát.
+                                        {lines.length === 0
+                                            ? 'Chưa có câu hát nào. Chuyển sang tab Sửa danh sách câu để dán lời bài hát.'
+                                            : 'Tất cả các câu cần duyệt đã được kiểm tra xong!'}
                                     </div>
                                 ) : (
-                                    lines.map((line, idx) => {
+                                    visibleEntries.map(({ line, idx }) => {
                                         const isActive = idx === activeIndex;
                                         const isFlagged = flagged.has(idx);
+                                        const isMissing = line.time === null;
+                                        const reasonText = line.reason ? REASON_LABELS[line.reason] || line.reason : undefined;
+                                        const confPct =
+                                            typeof line.confidence === 'number' ? Math.round(line.confidence * 100) : null;
                                         return (
                                             <div
-                                                key={`${idx}-${line.text.slice(0, 12)}`}
+                                                key={`${line.lineId}-${idx}`}
                                                 ref={isActive ? activeRowRef : undefined}
                                                 className={`lrc-studio__row ${isActive ? 'is-active' : ''} ${
-                                                    line.time !== null ? 'is-stamped' : ''
+                                                    !isMissing ? 'is-stamped' : ''
                                                 } ${isFlagged ? 'is-flagged' : ''}`}
                                                 onClick={() => {
                                                     setActiveIndex(idx);
-                                                    if (line.time !== null) seekTo(line.time);
+                                                    seekForLineContext(idx, lines);
                                                 }}
                                             >
                                                 <span className="lrc-studio__idx">#{idx + 1}</span>
                                                 <span className="lrc-studio__ts">
                                                     {line.time !== null ? formatLrcTimestamp(line.time) : '[--:--.--]'}
                                                 </span>
-                                                <span className="lrc-studio__text">
+                                                <span className="lrc-studio__text" title={reasonText}>
                                                     {line.text}
-                                                    {isFlagged && (
-                                                        <span className="badge badge-warning ml-2" style={{ fontSize: 10 }}>
-                                                            Kiểm tra
+                                                    {isMissing ? (
+                                                        <span className="badge badge-danger ml-2" style={{ fontSize: 10 }}>
+                                                            Thiếu mốc
                                                         </span>
-                                                    )}
+                                                    ) : isFlagged ? (
+                                                        <span className="badge badge-warning ml-2" style={{ fontSize: 10 }}>
+                                                            Mơ hồ{confPct !== null ? ` · ${confPct}%` : ''}
+                                                        </span>
+                                                    ) : line.status === 'reviewed' ? (
+                                                        <span className="badge badge-success ml-2" style={{ fontSize: 10 }}>
+                                                            Đã duyệt
+                                                        </span>
+                                                    ) : confPct !== null ? (
+                                                        <span className="badge badge-light text-success ml-2" style={{ fontSize: 10 }}>
+                                                            {confPct}%
+                                                        </span>
+                                                    ) : null}
                                                 </span>
                                                 <div
                                                     className="lrc-studio__row-actions"
@@ -513,13 +621,25 @@ export function LrcStudioModal({
                                                             setActiveIndex(idx);
                                                             const now = Math.max(0, audioRef.current?.currentTime || 0);
                                                             setLines((prev) =>
-                                                                prev.map((it, i) => (i === idx ? { ...it, time: now } : it))
+                                                                prev.map((it, i) =>
+                                                                    i === idx ? { ...it, time: now, status: 'reviewed' } : it
+                                                                )
                                                             );
                                                             clearFlag(idx);
                                                         }}
                                                     >
                                                         Gán
                                                     </button>
+                                                    {isFlagged && line.time !== null && (
+                                                        <button
+                                                            type="button"
+                                                            className="btn btn-outline-success btn-sm py-0 px-1"
+                                                            title="Xác nhận mốc hiện tại là chính xác"
+                                                            onClick={() => approveLineAsIs(idx)}
+                                                        >
+                                                            OK
+                                                        </button>
+                                                    )}
                                                     {line.time !== null && (
                                                         <>
                                                             <button
@@ -562,7 +682,9 @@ export function LrcStudioModal({
                     <span className="small text-muted">
                         {stampedCount === 0
                             ? 'Chưa có câu nào được gắn mốc thời gian.'
-                            : `Sẵn sàng xuất ${stampedCount} câu đồng bộ LRC.`}
+                            : missingCount > 0
+                              ? `${stampedCount}/${lines.length} câu có mốc (còn ${missingCount} câu thiếu mốc chưa gán).`
+                              : `Sẵn sàng xuất ${stampedCount}/${lines.length} câu đồng bộ LRC.`}
                     </span>
                     <div>
                         <button type="button" className="btn btn-secondary btn-sm mr-2" onClick={onClose}>

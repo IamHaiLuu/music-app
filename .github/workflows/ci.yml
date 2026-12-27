@@ -55,8 +55,15 @@ jobs:
           node-version: 22
       - name: Generate .env with random secrets
         run: node scripts/init-env.mjs
+      - name: Validate Compose configs & Python worker syntax
+        run: |
+          docker compose config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.gpu.yml config --quiet
+          python3 -m py_compile lrc-worker/app.py lrc-worker/ctc_aligner.py lrc-worker/eval/metrics.py lrc-worker/eval/benchmark.py lrc-worker/eval/test_lrc_eval.py
       - name: Build & start stack (wait for healthchecks)
         run: docker compose up -d --build --wait --wait-timeout 240
+      - name: Worker CTC & MIREX F1 unit tests
+        run: docker compose exec -T lrc-worker python -m unittest eval.test_lrc_eval -v
       - name: E2E API smoke test
         run: node e2e/api.e2e.mjs
       - name: Logs on failure

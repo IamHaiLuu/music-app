@@ -1,44 +1,65 @@
 """
-Studio AI LRC & Karaoke Worker (Demucs htdemucs + stable-ts Forced Alignment trên NVIDIA CUDA GPU).
+Studio AI LRC & Karaoke Worker (Demucs htdemucs + stable-ts Forced Alignment trên CUDA GPU / CPU).
 
-Kiến trúc 2 tầng chuẩn phòng thu:
-  1. Demucs (htdemucs, Meta AI) trên CUDA GPU:
-     - Tách bài hát thành 2 stem sạch: `vocals` (giọng hát acapella) và `no_vocals` (beat karaoke chuẩn studio).
-     - Cache stem theo SHA-256 của file nhạc để đổi model Whisper hoặc tạo Karaoke lại mất 0 giây.
-     - Giải phóng VRAM ngay sau khi tách xong để nhường tối đa bộ nhớ cho Whisper (chạy mượt trong 6GB VRAM RTX 3050).
-  2. stable-ts + OpenAI Whisper (turbo / large-v3-turbo / medium / small):
-     - Khi có `plainLyrics`: chạy **Acoustic Forced Alignment** (`model.align(..., original_split=True, vad=True,
-       suppress_silence=True)`) trực tiếp trên stem `vocals` sạch → ép Whisper căn từng âm tiết bằng
-       Cross-Attention DTW + phát hiện khoảng lặng thực tế, giữ 100% chính tả/dấu câu gốc, bám sát từng câu hát!
-     - Khi KHÔNG có `plainLyrics`: chạy `model.transcribe()` trên stem `vocals` sạch với Silero VAD +
-       `suppress_silence=True` → không còn ảo giác ở đoạn nhạc dạo intro/outro.
+Kiến trúc bảo vệ tài nguyên & ổn định dịch vụ:
+  1. Admission Control ở tầng ASGI (TRƯỚC khi parse multipart / đọc file vào RAM):
+     - Chặn sớm request vượt `LRC_MAX_AUDIO_MB` (413) bằng kiểm tra Content-Length + đếm byte đang stream.
+     - Giới hạn hàng đợi `LRC_MAX_PENDING_JOBS` (GPU) và `LRC_MAX_WAVEFORM_JOBS` (CPU) → trả 429 ngay,
+       không giữ buffer file của các request đang chờ.
+  2. Stream upload ra file tạm theo từng chunk 1MB kết hợp tính SHA-256 → không nạp toàn bộ audio vào RAM.
+  3. Kiểm tra thời lượng audio (`LRC_MAX_AUDIO_DURATION_SEC`) trước khi vào hàng đợi GPU.
+  4. Chạy suy luận Demucs / Whisper trong tiến trình con bền bỉ (`multiprocessing` spawn):
+     - Giữ model ấm giữa các job bình thường (không phải nạp lại mỗi request).
+     - Áp dụng thời hạn cho từng job (`X-Job-Timeout-Ms` hoặc mặc định) và theo dõi ngắt kết nối HTTP:
+       nếu quá hạn hoặc API hủy/timeout, tiến trình con bị terminate/kill ngay để giải phóng GPU & RAM.
 """
 
 from __future__ import annotations
 
 import array
+import asyncio
 import gc
 import hashlib
 import html
+import json
+import multiprocessing as mp
 import os
+import queue
 import re
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
+from contextlib import asynccontextmanager
 from typing import Any
 
-import numpy as np
-import soundfile as sf
-import stable_whisper
-import torch
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import Response
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse, Response
+
+from ctc_aligner import (
+    CtcThresholds,
+    align_lines_ctc,
+    format_lrc_time as ctc_format_lrc_time,
+    supports_ctc_language,
+    unload_ctc_model,
+)
 
 DEFAULT_MODEL = os.getenv("WHISPER_MODEL", "large-v3-turbo").strip() or "large-v3-turbo"
+DEFAULT_ALIGNER = os.getenv("LRC_ALIGNER", "ctc").strip().lower() or "ctc"
+ALLOWED_ALIGNERS = ("ctc", "whisper")
 REQUESTED_DEVICE = os.getenv("WHISPER_DEVICE", "auto").strip().lower() or "auto"
 CPU_THREADS = int(os.getenv("WHISPER_CPU_THREADS", "4"))
+
+MAX_AUDIO_MB = max(1, int(os.getenv("LRC_MAX_AUDIO_MB", "50")))
+MAX_AUDIO_BYTES = MAX_AUDIO_MB * 1024 * 1024
+MULTIPART_OVERHEAD_BYTES = 2 * 1024 * 1024
+MAX_AUDIO_DURATION_SEC = max(10.0, float(os.getenv("LRC_MAX_AUDIO_DURATION_SEC", "900")))
+MAX_PENDING_GPU_JOBS = max(1, int(os.getenv("LRC_MAX_PENDING_JOBS", "2")))
+MAX_PENDING_WAVEFORM_JOBS = max(1, int(os.getenv("LRC_MAX_WAVEFORM_JOBS", "4")))
+JOB_TIMEOUT_TRANSCRIBE_SEC = max(10.0, float(os.getenv("LRC_TRANSCRIBE_TIMEOUT_SEC", "450")))
+JOB_TIMEOUT_KARAOKE_SEC = max(10.0, float(os.getenv("LRC_KARAOKE_TIMEOUT_SEC", "110")))
+JOB_TIMEOUT_WAVEFORM_SEC = max(5.0, float(os.getenv("LRC_WAVEFORM_TIMEOUT_SEC", "25")))
+UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 ALLOWED_MODELS = ("tiny", "base", "small", "medium", "large-v3-turbo", "turbo")
 MODEL_NAME_MAP = {
@@ -59,15 +80,16 @@ VIETNAMESE_CHARS_RE = re.compile(
     re.IGNORECASE,
 )
 
-app = FastAPI(title="Music App Studio AI LRC Worker", version="3.0.0")
-
-_gpu_lock = threading.Lock()
+# Runtime state trong tiến trình con GPU (và dùng chung khi gọi helper thuần)
 _whisper_model: Any = None
 _loaded_model_key: str | None = None
+_active_device: str | None = None
 
 
 def detect_gpu_count() -> int:
     try:
+        import torch
+
         return int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
     except Exception:
         return 0
@@ -77,9 +99,6 @@ def resolve_device() -> str:
     if REQUESTED_DEVICE == "cpu":
         return "cpu"
     return "cuda" if detect_gpu_count() > 0 else "cpu"
-
-
-_active_device = resolve_device()
 
 
 def safe_audio_suffix(filename: str | None) -> str:
@@ -108,7 +127,6 @@ def clean_plain_lyrics(raw: str) -> list[str]:
     lines: list[str] = []
     for ln in text.splitlines():
         cleaned = re.sub(r"\s+", " ", ln).strip()
-        # Bỏ các thẻ tiêu đề đoạn kiểu [Chorus], [Verse 1] nếu người dùng copy từ Genius/Musixmatch
         if not cleaned:
             continue
         if re.fullmatch(r"\[[^\]]{1,40}\]", cleaned):
@@ -118,12 +136,7 @@ def clean_plain_lyrics(raw: str) -> list[str]:
 
 
 def prepare_line_for_alignment(line: str) -> str:
-    """
-    Chuẩn hóa câu hát đưa vào bộ căn mốc âm học:
-    - Bỏ phần bè/ad-lib trong ngoặc (...) vì giọng bè lặp dễ kéo lùi/trễ mốc câu,
-      nhưng nếu cả câu nằm trong ngoặc (vd '(Hino in your mind)') thì giữ nội dung bên trong.
-    - Mở rộng chữ lặp kiểu 'M-m-mà' -> 'mà' cho dễ khớp ngữ âm hơn (chỉ dùng lúc align, output giữ 100% chữ gốc).
-    """
+    """Chuẩn hóa câu hát đưa vào bộ căn mốc âm học."""
     stripped = re.sub(r"\([^)]*\)", " ", line).strip()
     if not re.search(r"[0-9A-Za-zÀ-ỹ]", stripped):
         stripped = re.sub(r"[()]", " ", line).strip()
@@ -132,8 +145,10 @@ def prepare_line_for_alignment(line: str) -> str:
     return stripped or line
 
 
-def get_audio_duration(path: str) -> float:
+def get_audio_duration(path: str, timeout: float = 15.0) -> float:
     try:
+        import soundfile as sf
+
         info = sf.info(path)
         if info.duration > 0:
             return float(info.duration)
@@ -155,7 +170,7 @@ def get_audio_duration(path: str) -> float:
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=15,
+            timeout=max(2.0, timeout),
         )
         val = float(proc.stdout.decode("utf-8", errors="ignore").strip() or "0")
         return max(0.0, val)
@@ -163,7 +178,7 @@ def get_audio_duration(path: str) -> float:
         return 0.0
 
 
-def decode_to_stereo_wav(src_path: str, sample_rate: int = 44100) -> str:
+def decode_to_stereo_wav(src_path: str, sample_rate: int = 44100, timeout: float = 60.0) -> str:
     """Giải mã mọi định dạng audio (.mp3/.m4a/.ogg/.flac/.wav) sang WAV chuẩn bằng FFmpeg an toàn."""
     dst_fd, dst_path = tempfile.mkstemp(suffix=".wav")
     os.close(dst_fd)
@@ -185,7 +200,7 @@ def decode_to_stereo_wav(src_path: str, sample_rate: int = 44100) -> str:
         "pcm_s16le",
         dst_path,
     ]
-    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=max(5.0, timeout))
     if proc.returncode != 0 or not os.path.exists(dst_path) or os.path.getsize(dst_path) < 1024:
         try:
             os.remove(dst_path)
@@ -211,23 +226,28 @@ def cleanup_stem_cache() -> None:
 
 
 def unload_whisper() -> None:
-    """Giải phóng Whisper khỏi VRAM trước khi chạy Demucs để đảm bảo luôn dư VRAM trên GPU 6GB."""
+    """Giải phóng Whisper (và CTC model nếu cần) khỏi VRAM trước khi chạy Demucs để đảm bảo dư VRAM."""
     global _whisper_model, _loaded_model_key
     if _whisper_model is not None:
         del _whisper_model
         _whisper_model = None
         _loaded_model_key = None
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+    unload_ctc_model()
 
 
-def separate_stems_demucs(raw_bytes: bytes, src_path: str) -> tuple[str, str]:
+def separate_stems_demucs(digest: str, src_path: str, deadline: float) -> tuple[str, str]:
     """
-    Tách giọng hát sạch (`vocals.wav` 16kHz mono cho Whisper) và nhạc nền (`no_vocals.wav` 44.1kHz stereo cho Karaoke)
-    bằng Meta AI Demucs (`htdemucs`) trên CUDA GPU. Có cache theo SHA-256.
+    Tách giọng hát sạch (`vocals_16k.wav`) và nhạc nền (`no_vocals.wav`) bằng Meta AI Demucs (`htdemucs`).
+    Dùng `digest` SHA-256 đã tính khi stream file → không giữ raw audio bytes trong RAM.
     """
-    digest = hashlib.sha256(raw_bytes).hexdigest()[:24]
     cache_dir = os.path.join(STEM_CACHE_DIR, digest)
     vocals_16k = os.path.join(cache_dir, "vocals_16k.wav")
     no_vocals_wav = os.path.join(cache_dir, "no_vocals.wav")
@@ -237,19 +257,22 @@ def separate_stems_demucs(raw_bytes: bytes, src_path: str) -> tuple[str, str]:
         print(f"[demucs] Cache hit for {digest}", flush=True)
         return vocals_16k, no_vocals_wav
 
-    # Nhường VRAM cho Demucs trước khi chạy
     unload_whisper()
 
+    import numpy as np
+    import soundfile as sf
+    import torch
     from demucs.apply import apply_model
     from demucs.pretrained import get_model as get_demucs_model
 
+    remaining = max(5.0, deadline - time.monotonic())
     device = resolve_device()
-    wav_44k = decode_to_stereo_wav(src_path, sample_rate=44100)
+    wav_44k = decode_to_stereo_wav(src_path, sample_rate=44100, timeout=min(60.0, remaining))
     t0 = time.time()
     model = None
     try:
-        data, sr = sf.read(wav_44k, dtype="float32", always_2d=True)  # (samples, 2)
-        wav_tensor = torch.from_numpy(data.T).unsqueeze(0)  # (1, 2, samples)
+        data, sr = sf.read(wav_44k, dtype="float32", always_2d=True)
+        wav_tensor = torch.from_numpy(data.T).unsqueeze(0)
 
         model = get_demucs_model("htdemucs")
         model.to(device)
@@ -261,18 +284,16 @@ def separate_stems_demucs(raw_bytes: bytes, src_path: str) -> tuple[str, str]:
         norm_in = ((wav_tensor - mean) / std).to(device)
 
         with torch.no_grad():
-            # segment=7.8 & overlap=0.25 tối ưu tốc độ & giới hạn VRAM (~1.4GB trên RTX 3050)
             sources = apply_model(model, norm_in, shifts=1, split=True, overlap=0.25, progress=False, device=device)
-        sources = sources * std + mean  # (1, num_sources, 2, samples)
+        sources = sources * std + mean
         sources_cpu = sources[0].cpu()
 
-        source_names = list(model.sources)  # ['drums', 'bass', 'other', 'vocals']
+        source_names = list(model.sources)
         vocal_idx = source_names.index("vocals")
-        vocals_stereo = sources_cpu[vocal_idx].numpy()  # (2, samples)
+        vocals_stereo = sources_cpu[vocal_idx].numpy()
 
-        # no_vocals = tổng tất cả nhạc cụ còn lại (chuẩn phòng thu!)
         inst_stereo = np.zeros_like(vocals_stereo)
-        for idx, name in enumerate(source_names):
+        for idx, _ in enumerate(source_names):
             if idx != vocal_idx:
                 inst_stereo += sources_cpu[idx].numpy()
 
@@ -281,7 +302,7 @@ def separate_stems_demucs(raw_bytes: bytes, src_path: str) -> tuple[str, str]:
         sf.write(tmp_vocals_44k, np.clip(vocals_stereo.T, -1.0, 1.0), sr, subtype="PCM_16")
         sf.write(no_vocals_wav, np.clip(inst_stereo.T, -1.0, 1.0), sr, subtype="PCM_16")
 
-        # Chuyển vocals sang 16kHz mono + nhẹ dynaudnorm cho Whisper nhận giọng rõ nhất
+        remaining_ff = max(5.0, min(45.0, deadline - time.monotonic()))
         proc = subprocess.run(
             [
                 "ffmpeg",
@@ -303,7 +324,7 @@ def separate_stems_demucs(raw_bytes: bytes, src_path: str) -> tuple[str, str]:
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=45,
+            timeout=remaining_ff,
         )
         if proc.returncode != 0 or not os.path.exists(vocals_16k):
             shutil.move(tmp_vocals_44k, vocals_16k)
@@ -332,6 +353,14 @@ def separate_stems_demucs(raw_bytes: bytes, src_path: str) -> tuple[str, str]:
 def load_whisper(requested_name: str | None = None) -> tuple[Any, str]:
     """Nạp model stable-ts (OpenAI Whisper PyTorch) lên CUDA GPU (tự fallback CPU nếu lỗi)."""
     global _whisper_model, _loaded_model_key, _active_device
+    import stable_whisper
+    import torch
+
+    if CPU_THREADS > 0:
+        try:
+            torch.set_num_threads(CPU_THREADS)
+        except Exception:
+            pass
 
     display_name = (requested_name or "").strip() or DEFAULT_MODEL
     if display_name not in ALLOWED_MODELS:
@@ -355,8 +384,15 @@ def load_whisper(requested_name: str | None = None) -> tuple[Any, str]:
         else:
             raise
     _loaded_model_key = whisper_name
-    print(f"[lrc-worker] Loaded stable-ts model={whisper_name} ({display_name}) device={_active_device} in {time.time() - t0:.2f}s", flush=True)
+    print(
+        f"[lrc-worker] Loaded stable-ts model={whisper_name} ({display_name}) device={_active_device} in {time.time() - t0:.2f}s",
+        flush=True,
+    )
     return _whisper_model, display_name
+
+
+def _norm_for_seg_match(text: str) -> str:
+    return re.sub(r"[^\w\s]", "", text.lower()).strip()
 
 
 def align_lines_acoustic(
@@ -364,15 +400,15 @@ def align_lines_acoustic(
     audio_path: str,
     cleaned_lines: list[str],
     language: str,
-    duration: float,
-) -> tuple[str, int, list[int]]:
+) -> dict[str, Any]:
     """
-    Acoustic Forced Alignment bằng `stable-ts` `model.align()` trực tiếp trên giọng hát sạch:
-      - `original_split=True`: giữ chính xác từng câu hát gốc làm từng segment riêng.
-      - `vad=True` + `suppress_silence=True`: dùng Silero VAD + RMS năng lượng trên stem vocals sạch
-        để kéo chặt mốc bắt đầu câu hát vào đúng thời điểm ca sĩ cất giọng, tuyệt đối không đặt vào khoảng nhạc dạo.
-      - Trả về (lrc_text, high_conf_count, low_conf_indices).
+    Acoustic Forced Alignment dự phòng bằng `stable-ts` `model.align()` (cho ngôn ngữ ngoài hệ Latin
+    hoặc khi admin chủ động chọn Whisper DTW).
+    Không chia timestamp theo số từ, không tự cộng giây cho dòng thiếu.
     """
+    import numpy as np
+
+    cfg = CtcThresholds()
     align_lines = [prepare_line_for_alignment(ln) for ln in cleaned_lines]
     align_text = "\n".join(align_lines)
 
@@ -393,78 +429,774 @@ def align_lines_acoustic(
     n = len(cleaned_lines)
     segments = list(result.segments) if result and result.segments else []
 
-    # Ánh xạ từng segment về đúng từng dòng gốc
-    starts: list[float] = []
-    confs: list[float] = []
-
+    # Ánh xạ bảo toàn thứ tự 1-1 theo lineId (tuyệt đối không cắt word theo số từ hay bịa mốc)
+    matched_seg: list[Any | None] = [None] * n
     if len(segments) == n:
-        for seg in segments:
-            words = list(seg.words) if seg.words else []
-            t_start = float(words[0].start) if words else float(seg.start)
-            avg_prob = float(np.mean([w.probability for w in words])) if words else 0.5
-            starts.append(max(0.0, t_start))
-            confs.append(avg_prob)
-    else:
-        # Trường hợp hiếm stable-ts gộp/tách segment: ánh xạ lại theo số từ từng dòng từ toàn bộ chuỗi word
-        all_words = list(result.all_words()) if result else []
-        cursor = 0
+        matched_seg = segments
+    elif segments:
+        seg_cursor = 0
         for idx, aln in enumerate(align_lines):
-            w_cnt = max(1, len(aln.split()))
-            if cursor < len(all_words):
-                slice_w = all_words[cursor : min(len(all_words), cursor + w_cnt)]
-                starts.append(max(0.0, float(slice_w[0].start)))
-                confs.append(float(np.mean([w.probability for w in slice_w])))
-                cursor += len(slice_w)
-            else:
-                prev_t = starts[-1] + 2.0 if starts else (idx * (duration / max(1, n)))
-                starts.append(min(duration, prev_t))
-                confs.append(0.1)
+            target = _norm_for_seg_match(aln)
+            for j in range(seg_cursor, len(segments)):
+                cand = _norm_for_seg_match(getattr(segments[j], "text", "") or "")
+                if target and (cand == target or target in cand or cand in target):
+                    matched_seg[idx] = segments[j]
+                    seg_cursor = j + 1
+                    break
 
-    # Bảo đảm đơn điệu tuyệt đối (không câu sau < câu trước)
-    for i in range(1, n):
-        if starts[i] < starts[i - 1] + 0.15:
-            starts[i] = starts[i - 1] + 0.15
+    line_reports: list[dict[str, Any]] = []
+    prev_valid_start: float | None = None
 
-    # Flag những dòng có độ tin cậy âm học thấp (< 0.30) để admin có thể nghe kiểm tra nhanh trong Studio
-    low_conf: list[int] = [i for i, c in enumerate(confs) if c < 0.30]
-    high_conf_count = n - len(low_conf)
+    for idx, orig_text in enumerate(cleaned_lines):
+        seg = matched_seg[idx]
+        if seg is None:
+            line_reports.append(
+                {
+                    "lineId": idx,
+                    "text": orig_text,
+                    "startSec": None,
+                    "confidence": 0.0,
+                    "status": "missing",
+                    "reason": "segment_unmatched",
+                    "firstClearSyllable": None,
+                }
+            )
+            continue
 
-    lrc_out = "\n".join(f"{format_lrc_time(starts[i])} {cleaned_lines[i]}" for i in range(n))
-    return lrc_out, high_conf_count, low_conf
+        words = list(seg.words) if getattr(seg, "words", None) else []
+        if not words:
+            line_reports.append(
+                {
+                    "lineId": idx,
+                    "text": orig_text,
+                    "startSec": None,
+                    "confidence": 0.0,
+                    "status": "missing",
+                    "reason": "no_word_timestamps",
+                    "firstClearSyllable": None,
+                }
+            )
+            continue
 
+        probs = [float(getattr(w, "probability", 0.0) or 0.0) for w in words]
+        avg_prob = float(np.mean(probs))
+        clear_indices = [w_i for w_i, p in enumerate(probs) if p >= cfg.syllable_min_score]
+        first_clear_idx = clear_indices[0] if clear_indices else None
+        clear_ratio = len(clear_indices) / float(max(1, len(words)))
 
-@app.get("/health")
-def health() -> dict[str, Any]:
+        if first_clear_idx is None or (avg_prob < cfg.line_min_conf and clear_ratio < 0.25):
+            line_reports.append(
+                {
+                    "lineId": idx,
+                    "text": orig_text,
+                    "startSec": None,
+                    "confidence": round(avg_prob, 3),
+                    "status": "missing",
+                    "reason": "no_clear_vocal_signal",
+                    "firstClearSyllable": None,
+                    "syllableCount": len(words),
+                    "clearSyllableCount": len(clear_indices),
+                }
+            )
+            continue
+
+        start_sec = round(max(0.0, float(words[first_clear_idx].start)), 3)
+        reasons: list[str] = []
+        if first_clear_idx > 0:
+            reasons.append("leading_syllable_weak")
+        if avg_prob < cfg.line_high_conf:
+            reasons.append("low_confidence")
+        if clear_ratio < cfg.min_clear_ratio:
+            reasons.append("partial_vocal_signal")
+        if prev_valid_start is not None and start_sec < prev_valid_start + 0.05:
+            reasons.append("non_monotonic_overlap")
+
+        prev_valid_start = start_sec if prev_valid_start is None else max(prev_valid_start, start_sec)
+        status = "ambiguous" if reasons else "aligned"
+        line_reports.append(
+            {
+                "lineId": idx,
+                "text": orig_text,
+                "startSec": start_sec,
+                "confidence": round(avg_prob, 3),
+                "status": status,
+                "reason": reasons[0] if reasons else None,
+                "firstClearSyllable": first_clear_idx,
+                "syllableCount": len(words),
+                "clearSyllableCount": len(clear_indices),
+            }
+        )
+
+    aligned_count = sum(1 for r in line_reports if r["status"] == "aligned")
+    ambiguous_count = sum(1 for r in line_reports if r["status"] == "ambiguous")
+    missing_count = sum(1 for r in line_reports if r["status"] == "missing")
+    review_indices = [int(r["lineId"]) for r in line_reports if r["status"] in ("ambiguous", "missing")]
+    missing_indices = [int(r["lineId"]) for r in line_reports if r["status"] == "missing"]
+    needs_review_count = len(review_indices)
+    lrc_lines = [
+        f"{ctc_format_lrc_time(float(r['startSec']))} {r['text']}" if r["startSec"] is not None else str(r["text"])
+        for r in line_reports
+    ]
+    avg_conf = round(float(np.mean([r["confidence"] for r in line_reports])) if line_reports else 0.0, 3)
+
     return {
-        "status": "ok",
-        "model": _loaded_model_key or DEFAULT_MODEL,
-        "defaultModel": DEFAULT_MODEL,
-        "availableModels": list(ALLOWED_MODELS),
-        "device": _active_device,
-        "computeType": "float16" if _active_device == "cuda" else "float32",
-        "gpuCount": detect_gpu_count(),
-        "vocalSeparation": "demucs-htdemucs",
+        "lrcLyrics": "\n".join(lrc_lines),
+        "lines": line_reports,
+        "alignedLines": aligned_count,
+        "ambiguousLines": ambiguous_count,
+        "missingLines": missing_count,
+        "needsReviewCount": needs_review_count,
+        "needsReviewRate": round((needs_review_count / max(1, n)) * 100.0, 1),
+        "matchedLines": aligned_count,
+        "totalLines": n,
+        "matchRate": round((aligned_count / max(1, n)) * 100.0, 1),
+        "avgConfidence": avg_conf,
+        "lowConfidenceIndices": review_indices,
+        "reviewIndices": review_indices,
+        "missingIndices": missing_indices,
         "aligner": "stable-ts-dtw",
-        "loaded": _whisper_model is not None,
     }
 
 
-@app.post("/transcribe")
-def transcribe(
+# ===================== Tiến trình con GPU bền bỉ (có thể terminate/kill khi quá hạn) =====================
+
+
+def _execute_transcribe_job(job: dict[str, Any]) -> dict[str, Any]:
+    tmp_path: str = job["tmp_path"]
+    digest: str = job["digest"]
+    cleaned_lines: list[str] = job["cleaned_lines"]
+    use_align: bool = len(cleaned_lines) > 0
+    lang: str | None = job["lang"]
+    model_name: str = job["model"]
+    requested_aligner: str = (job.get("aligner") or DEFAULT_ALIGNER).strip().lower()
+    use_vocal_sep: bool = job["use_vocal_sep"]
+    duration: float = float(job["duration"])
+    deadline: float = time.monotonic() + float(job["timeout_sec"])
+
+    audio_for_align = tmp_path
+    if use_vocal_sep:
+        try:
+            vocals_16k, _ = separate_stems_demucs(digest, tmp_path, deadline)
+            audio_for_align = vocals_16k
+            if duration <= 0:
+                duration = get_audio_duration(vocals_16k)
+        except Exception as exc:
+            print(f"[demucs] Separation failed ({exc}), falling back to raw audio", flush=True)
+
+    if time.monotonic() >= deadline:
+        raise TimeoutError("Tác vụ AI đã vượt quá thời hạn xử lý")
+
+    if use_align:
+        effective_lang = lang or "vi"
+        use_ctc = requested_aligner != "whisper" and supports_ctc_language(effective_lang)
+        if use_ctc:
+            # Giải phóng Whisper trước khi chạy CTC để tiết kiệm VRAM
+            if _whisper_model is not None:
+                unload_whisper()
+            t_aln = time.time()
+            ctc_res = align_lines_ctc(
+                audio_path=audio_for_align,
+                cleaned_lines=cleaned_lines,
+                language=effective_lang,
+                device=resolve_device(),
+                deadline=deadline,
+            )
+            used_dev = ctc_res.pop("device", resolve_device())
+            print(
+                f"[lrc-worker] CTC forced align done in {time.time() - t_aln:.2f}s | "
+                f"aligned={ctc_res['alignedLines']}/{ctc_res['totalLines']} | "
+                f"ambiguous={ctc_res['ambiguousLines']} | missing={ctc_res['missingLines']} | device={used_dev}",
+                flush=True,
+            )
+            return {
+                **ctc_res,
+                "plainLyrics": "\n".join(cleaned_lines),
+                "language": effective_lang,
+                "duration": round(duration),
+                "mode": "align",
+                "model": "mms-fa-ctc",
+                "segments": ctc_res["totalLines"],
+                "_worker_meta": {"model": "mms-fa-ctc", "device": used_dev},
+            }
+
+        unload_ctc_model()
+        whisper_model, used_model = load_whisper(model_name)
+        t_aln = time.time()
+        aln_res = align_lines_acoustic(
+            whisper_model,
+            audio_for_align,
+            cleaned_lines,
+            effective_lang,
+        )
+        print(
+            f"[lrc-worker] Whisper DTW align done in {time.time() - t_aln:.2f}s | "
+            f"aligned={aln_res['alignedLines']}/{aln_res['totalLines']} | "
+            f"ambiguous={aln_res['ambiguousLines']} | missing={aln_res['missingLines']} | model={used_model}",
+            flush=True,
+        )
+        return {
+            **aln_res,
+            "plainLyrics": "\n".join(cleaned_lines),
+            "language": effective_lang,
+            "duration": round(duration),
+            "mode": "align",
+            "model": used_model,
+            "segments": aln_res["totalLines"],
+            "_worker_meta": {"model": _loaded_model_key, "device": _active_device},
+        }
+
+    # Chế độ tự chép lời (không có lời chuẩn để đối chiếu) → KHÔNG trả matchRate=100 giả
+    unload_ctc_model()
+    whisper_model, used_model = load_whisper(model_name)
+    t_tr = time.time()
+    result = whisper_model.transcribe(
+        audio_for_align,
+        language=lang,
+        vad=True,
+        vad_threshold=0.35,
+        suppress_silence=True,
+        suppress_word_ts=True,
+        regroup=True,
+        condition_on_previous_text=False,
+        no_speech_threshold=0.75,
+        compression_ratio_threshold=2.4,
+        beam_size=5,
+        verbose=False,
+    )
+    import numpy as np
+
+    cfg = CtcThresholds()
+    detected_lang = str(getattr(result, "language", lang or "vi") or "vi")
+    lrc_lines: list[str] = []
+    plain_lines: list[str] = []
+    line_reports: list[dict[str, Any]] = []
+    low_conf_indices: list[int] = []
+
+    for seg in result.segments or []:
+        text = (seg.text or "").strip()
+        if not text:
+            continue
+        words = list(seg.words) if getattr(seg, "words", None) else []
+        t_start = round(max(0.0, float(words[0].start) if words else float(seg.start)), 3)
+        seg_conf = round(
+            float(np.mean([float(getattr(w, "probability", 0.0) or 0.0) for w in words])) if words else 0.0,
+            3,
+        )
+        line_id = len(line_reports)
+        is_low = seg_conf < cfg.line_high_conf
+        if is_low:
+            low_conf_indices.append(line_id)
+        lrc_lines.append(f"{format_lrc_time(t_start)} {text}")
+        plain_lines.append(text)
+        line_reports.append(
+            {
+                "lineId": line_id,
+                "text": text,
+                "startSec": t_start,
+                "confidence": seg_conf,
+                "status": "transcribed",
+                "reason": "unverified_asr_low_conf" if is_low else "unverified_asr",
+            }
+        )
+
+    total_seg = len(lrc_lines)
+    avg_conf = round(float(np.mean([r["confidence"] for r in line_reports])) if line_reports else 0.0, 3)
+    print(
+        f"[lrc-worker] Transcribe done in {time.time() - t_tr:.2f}s | segments={total_seg} | model={used_model}",
+        flush=True,
+    )
+    return {
+        "lrcLyrics": "\n".join(lrc_lines),
+        "plainLyrics": "\n".join(plain_lines),
+        "language": detected_lang,
+        "duration": round(duration),
+        "mode": "transcribe",
+        "model": used_model,
+        "aligner": "whisper-transcribe",
+        "segments": total_seg,
+        "totalLines": total_seg,
+        "alignedLines": 0,
+        "ambiguousLines": total_seg,
+        "missingLines": 0,
+        "matchedLines": 0,
+        "matchRate": None,
+        "needsReviewCount": total_seg,
+        "needsReviewRate": 100.0 if total_seg > 0 else 0.0,
+        "avgConfidence": avg_conf,
+        "lowConfidenceIndices": low_conf_indices,
+        "reviewIndices": list(range(total_seg)),
+        "missingIndices": [],
+        "lines": line_reports,
+        "_worker_meta": {"model": _loaded_model_key, "device": _active_device},
+    }
+
+
+def _execute_karaoke_job(job: dict[str, Any]) -> dict[str, Any]:
+    tmp_path: str = job["tmp_path"]
+    digest: str = job["digest"]
+    out_path: str = job["out_path"]
+    deadline: float = time.monotonic() + float(job["timeout_sec"])
+
+    demucs_wav: str | None = None
+    try:
+        _, demucs_wav = separate_stems_demucs(digest, tmp_path, deadline)
+    except Exception as exc:
+        print(f"[karaoke] Demucs failed ({exc}), falling back to FFmpeg center-cancel", flush=True)
+
+    remaining = max(5.0, deadline - time.monotonic())
+    if demucs_wav and os.path.exists(demucs_wav):
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            demucs_wav,
+            "-af",
+            "loudnorm=I=-14:TP=-1.5:LRA=11",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            out_path,
+        ]
+    else:
+        filter_complex = (
+            "[0:a]aformat=channel_layouts=stereo,asplit=2[bass_in][side_in];"
+            "[bass_in]lowpass=f=150,volume=0.85[bass];"
+            "[side_in]highpass=f=150,stereotools=mlev=0.04:slev=1.25[side];"
+            "[bass][side]amix=inputs=2:duration=longest:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[out]"
+        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            tmp_path,
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[out]",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            out_path,
+        ]
+
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=remaining)
+    if proc.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) < 1024:
+        err_msg = proc.stderr.decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(f"Tạo bản Karaoke thất bại: {err_msg or 'ffmpeg error'}")
+
+    return {"ok": True, "_worker_meta": {"model": _loaded_model_key, "device": _active_device}}
+
+
+def _gpu_child_loop(req_q: Any, res_q: Any) -> None:
+    """Vòng lặp xử lý job tuần tự trong tiến trình con GPU."""
+    while True:
+        job = req_q.get()
+        if job is None:
+            break
+        job_id = job.get("job_id")
+        kind = job.get("kind")
+        try:
+            if kind == "transcribe":
+                data = _execute_transcribe_job(job)
+            elif kind == "karaoke":
+                data = _execute_karaoke_job(job)
+            else:
+                raise ValueError(f"Unknown job kind: {kind}")
+            res_q.put({"job_id": job_id, "ok": True, "data": data})
+        except TimeoutError as exc:
+            res_q.put({"job_id": job_id, "ok": False, "status": 504, "error": str(exc)})
+        except Exception as exc:
+            res_q.put({"job_id": job_id, "ok": False, "status": 500, "error": str(exc)})
+
+
+class ManagedGpuWorker:
+    """Quản lý tiến trình con GPU: giữ model ấm khi bình thường và kill ngay khi timeout/hủy."""
+
+    def __init__(self) -> None:
+        self._ctx = mp.get_context("spawn")
+        self._proc: Any = None
+        self._req_q: Any = None
+        self._res_q: Any = None
+        self._lock: asyncio.Lock | None = None
+        self._job_seq = 0
+        self.active = False
+        self.loaded_model: str | None = None
+        self.active_device: str = resolve_device()
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    def _ensure_started(self) -> None:
+        if self._proc is not None and self._proc.is_alive():
+            return
+        self.stop(force=True)
+        self._req_q = self._ctx.Queue(maxsize=1)
+        self._res_q = self._ctx.Queue(maxsize=1)
+        self._proc = self._ctx.Process(target=_gpu_child_loop, args=(self._req_q, self._res_q), daemon=True)
+        self._proc.start()
+
+    def stop(self, force: bool = False) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if not force and proc.is_alive() and self._req_q is not None:
+                    self._req_q.put_nowait(None)
+                    proc.join(timeout=2.0)
+            except Exception:
+                pass
+            if proc.is_alive():
+                try:
+                    proc.terminate()
+                    proc.join(timeout=2.0)
+                except Exception:
+                    pass
+            if proc.is_alive():
+                try:
+                    proc.kill()
+                    proc.join(timeout=2.0)
+                except Exception:
+                    pass
+        for q in (self._req_q, self._res_q):
+            if q is not None:
+                try:
+                    q.close()
+                except Exception:
+                    pass
+        self._req_q = None
+        self._res_q = None
+        self.loaded_model = None
+
+    async def run_job(self, job: dict[str, Any], deadline: float, request: Request) -> dict[str, Any]:
+        lock = self._get_lock()
+        # Chờ đến lượt khóa GPU nhưng tôn trọng deadline và kiểm tra client disconnect
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise HTTPException(status_code=504, detail="Yêu cầu chờ hàng đợi AI quá thời hạn cho phép")
+            if await request.is_disconnected():
+                raise HTTPException(status_code=499, detail="Yêu cầu đã bị hủy trước khi xử lý")
+            try:
+                await asyncio.wait_for(lock.acquire(), timeout=min(0.25, remaining))
+                break
+            except asyncio.TimeoutError:
+                continue
+
+        self.active = True
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 1.0:
+                raise HTTPException(status_code=504, detail="Tác vụ xử lý AI vượt quá thời hạn cho phép")
+            if await request.is_disconnected():
+                raise HTTPException(status_code=499, detail="Yêu cầu đã bị hủy")
+
+            self._ensure_started()
+            self._job_seq += 1
+            job_id = self._job_seq
+            payload = {**job, "job_id": job_id, "timeout_sec": remaining}
+            self._req_q.put(payload)
+
+            while True:
+                if await request.is_disconnected():
+                    print(f"[lrc-worker] Client disconnected during job #{job_id}, terminating worker subprocess", flush=True)
+                    self.stop(force=True)
+                    raise HTTPException(status_code=499, detail="Yêu cầu đã bị phía gọi hủy")
+
+                if time.monotonic() >= deadline:
+                    print(f"[lrc-worker] Job #{job_id} exceeded deadline, terminating worker subprocess", flush=True)
+                    self.stop(force=True)
+                    raise HTTPException(status_code=504, detail="Tác vụ xử lý AI vượt quá thời hạn cho phép và đã bị hủy")
+
+                if self._proc is None or not self._proc.is_alive():
+                    try:
+                        msg = self._res_q.get_nowait()
+                    except Exception:
+                        self.stop(force=True)
+                        raise HTTPException(status_code=500, detail="Tiến trình xử lý AI dừng đột ngột (có thể thiếu VRAM/RAM)")
+                else:
+                    try:
+                        msg = self._res_q.get_nowait()
+                    except queue.Empty:
+                        await asyncio.sleep(0.15)
+                        continue
+
+                if msg.get("job_id") != job_id:
+                    continue
+                if not msg.get("ok"):
+                    status = int(msg.get("status", 500))
+                    raise HTTPException(status_code=status, detail=f"Lỗi xử lý AI Whisper/Demucs: {msg.get('error')}")
+                data = msg["data"]
+                meta = data.pop("_worker_meta", None) if isinstance(data, dict) else None
+                if isinstance(meta, dict):
+                    if meta.get("model"):
+                        self.loaded_model = meta["model"]
+                    if meta.get("device"):
+                        self.active_device = meta["device"]
+                return data
+        finally:
+            self.active = False
+            lock.release()
+
+
+_gpu_worker = ManagedGpuWorker()
+
+
+# ===================== Admission Control Middleware (giới hạn hàng đợi & dung lượng TRƯỚC khi đọc file) =====================
+
+
+class AdmissionControlState:
+    def __init__(self) -> None:
+        self.pending_gpu = 0
+        self.pending_waveform = 0
+
+
+_admission_state = AdmissionControlState()
+
+
+async def _send_json_error(send: Any, status: int, detail: str, headers: list[tuple[bytes, bytes]] | None = None) -> None:
+    body = json.dumps({"detail": detail}, ensure_ascii=False).encode("utf-8")
+    hdrs: list[tuple[bytes, bytes]] = [
+        (b"content-type", b"application/json; charset=utf-8"),
+        (b"content-length", str(len(body)).encode("ascii")),
+    ]
+    if headers:
+        hdrs.extend(headers)
+    await send({"type": "http.response.start", "status": status, "headers": hdrs})
+    await send({"type": "http.response.body", "body": body})
+
+
+class _PayloadTooLargeError(Exception):
+    pass
+
+
+class AdmissionControlMiddleware:
+    """
+    Middleware thuần ASGI:
+      - Kiểm tra giới hạn hàng đợi & Content-Length TRƯỚC khi Starlette/FastAPI đọc body multipart.
+      - Bọc `receive` để cắt sớm nếu body thực tế vượt `MAX_AUDIO_BYTES + MULTIPART_OVERHEAD_BYTES`
+        (kể cả khi client gửi Transfer-Encoding: chunked không có Content-Length).
+    """
+
+    def __init__(self, app_inner: Any) -> None:
+        self.app_inner = app_inner
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or scope.get("method") != "POST":
+            await self.app_inner(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        is_gpu = path in ("/transcribe", "/karaoke")
+        is_wave = path == "/waveform"
+        if not is_gpu and not is_wave:
+            await self.app_inner(scope, receive, send)
+            return
+
+        max_body = MAX_AUDIO_BYTES + MULTIPART_OVERHEAD_BYTES
+        for raw_k, raw_v in scope.get("headers", []):
+            if raw_k.lower() == b"content-length":
+                try:
+                    cl = int(raw_v.decode("ascii").strip())
+                except ValueError:
+                    cl = 0
+                if cl > max_body:
+                    await _send_json_error(
+                        send,
+                        413,
+                        f"File âm thanh vượt quá giới hạn tối đa {MAX_AUDIO_MB}MB",
+                    )
+                    return
+                break
+
+        if is_gpu:
+            if _admission_state.pending_gpu >= MAX_PENDING_GPU_JOBS:
+                await _send_json_error(
+                    send,
+                    429,
+                    f"Hàng đợi xử lý AI đang đầy (tối đa {MAX_PENDING_GPU_JOBS} yêu cầu), vui lòng thử lại sau ít giây",
+                    headers=[(b"retry-after", b"5")],
+                )
+                return
+            _admission_state.pending_gpu += 1
+        else:
+            if _admission_state.pending_waveform >= MAX_PENDING_WAVEFORM_JOBS:
+                await _send_json_error(
+                    send,
+                    429,
+                    f"Hàng đợi tạo waveform đang đầy (tối đa {MAX_PENDING_WAVEFORM_JOBS} yêu cầu), vui lòng thử lại sau ít giây",
+                    headers=[(b"retry-after", b"2")],
+                )
+                return
+            _admission_state.pending_waveform += 1
+
+        received_bytes = 0
+        response_started = False
+
+        async def guarded_receive() -> dict[str, Any]:
+            nonlocal received_bytes
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                chunk = msg.get("body", b"")
+                received_bytes += len(chunk)
+                if received_bytes > max_body:
+                    raise _PayloadTooLargeError()
+            return msg
+
+        async def guarded_send(msg: dict[str, Any]) -> None:
+            nonlocal response_started
+            if msg.get("type") == "http.response.start":
+                response_started = True
+            await send(msg)
+
+        try:
+            await self.app_inner(scope, guarded_receive, guarded_send)
+        except _PayloadTooLargeError:
+            if not response_started:
+                await _send_json_error(
+                    send,
+                    413,
+                    f"File âm thanh vượt quá giới hạn tối đa {MAX_AUDIO_MB}MB",
+                )
+        finally:
+            if is_gpu:
+                _admission_state.pending_gpu = max(0, _admission_state.pending_gpu - 1)
+            else:
+                _admission_state.pending_waveform = max(0, _admission_state.pending_waveform - 1)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        _gpu_worker.stop(force=False)
+
+
+fastapi_app = FastAPI(title="Music App Studio AI LRC Worker", version="3.1.0", lifespan=lifespan)
+
+
+@fastapi_app.exception_handler(_PayloadTooLargeError)
+async def _handle_payload_too_large(_request: Request, _exc: _PayloadTooLargeError) -> JSONResponse:
+    return JSONResponse(
+        status_code=413,
+        content={"detail": f"File âm thanh vượt quá giới hạn tối đa {MAX_AUDIO_MB}MB"},
+    )
+
+
+def resolve_job_timeout(request: Request, default_sec: float) -> float:
+    raw = request.headers.get("x-job-timeout-ms")
+    if not raw:
+        return default_sec
+    try:
+        req_sec = float(raw) / 1000.0
+    except ValueError:
+        return default_sec
+    if req_sec <= 0:
+        return default_sec
+    return max(5.0, min(default_sec, req_sec))
+
+
+async def stream_upload_to_tempfile(upload: UploadFile, max_bytes: int = MAX_AUDIO_BYTES) -> tuple[str, str, int]:
+    """Stream file upload ra đĩa theo chunk 1MB kết hợp băm SHA-256 → không giữ nguyên file trong RAM."""
+    suffix = safe_audio_suffix(upload.filename)
+    fd, tmp_path = tempfile.mkstemp(suffix=suffix)
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as f:
+            while True:
+                chunk = await upload.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File âm thanh vượt quá giới hạn tối đa {max_bytes // (1024 * 1024)}MB",
+                    )
+                hasher.update(chunk)
+                f.write(chunk)
+        if total == 0:
+            raise HTTPException(status_code=400, detail="File âm thanh trống")
+        return tmp_path, hasher.hexdigest()[:24], total
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+    finally:
+        await upload.close()
+
+
+async def validate_audio_duration(tmp_path: str, deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise HTTPException(status_code=504, detail="Tác vụ vượt quá thời hạn cho phép")
+    duration = await asyncio.to_thread(get_audio_duration, tmp_path, min(15.0, remaining))
+    if duration > MAX_AUDIO_DURATION_SEC:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Thời lượng âm thanh ({int(round(duration))}s) vượt quá giới hạn tối đa {int(MAX_AUDIO_DURATION_SEC)}s",
+        )
+    return duration
+
+
+@fastapi_app.get("/health")
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "model": _gpu_worker.loaded_model or DEFAULT_MODEL,
+        "defaultModel": DEFAULT_MODEL,
+        "availableModels": list(ALLOWED_MODELS),
+        "device": _gpu_worker.active_device,
+        "computeType": "float16" if _gpu_worker.active_device == "cuda" else "float32",
+        "gpuCount": detect_gpu_count(),
+        "vocalSeparation": "demucs-htdemucs",
+        "aligner": "ctc-mms-fa" if DEFAULT_ALIGNER != "whisper" else "stable-ts-dtw",
+        "availableAligners": list(ALLOWED_ALIGNERS),
+        "loaded": _gpu_worker.loaded_model is not None,
+        "pendingJobs": _admission_state.pending_gpu,
+        "activeJob": _gpu_worker.active,
+        "limits": {
+            "maxAudioBytes": MAX_AUDIO_BYTES,
+            "maxAudioDurationSec": int(MAX_AUDIO_DURATION_SEC),
+            "maxPendingJobs": MAX_PENDING_GPU_JOBS,
+            "transcribeTimeoutSec": int(JOB_TIMEOUT_TRANSCRIBE_SEC),
+            "karaokeTimeoutSec": int(JOB_TIMEOUT_KARAOKE_SEC),
+            "waveformTimeoutSec": int(JOB_TIMEOUT_WAVEFORM_SEC),
+        },
+    }
+
+
+@fastapi_app.post("/transcribe")
+async def transcribe(
+    request: Request,
     audio: UploadFile = File(...),
     language: str = Form(""),
     plainLyrics: str = Form(""),
     model: str = Form(""),
+    aligner: str = Form(""),
     vocalEnhance: str = Form("true"),
 ) -> dict[str, Any]:
-    raw = audio.file.read()
-    if not raw:
-        raise HTTPException(status_code=400, detail="File âm thanh trống")
-
-    suffix = safe_audio_suffix(audio.filename)
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(raw)
-        tmp_path = tmp.name
+    timeout_sec = resolve_job_timeout(request, JOB_TIMEOUT_TRANSCRIBE_SEC)
+    deadline = time.monotonic() + timeout_sec
+    tmp_path, digest, _ = await stream_upload_to_tempfile(audio, MAX_AUDIO_BYTES)
 
     try:
         cleaned_lines = clean_plain_lyrics(plainLyrics)
@@ -477,98 +1209,26 @@ def transcribe(
             lang = "vi"
 
         use_vocal_sep = vocalEnhance.strip().lower() not in ("false", "0", "no")
-        duration = get_audio_duration(tmp_path)
+        chosen_aligner = aligner.strip().lower() or DEFAULT_ALIGNER
+        if chosen_aligner not in ALLOWED_ALIGNERS:
+            chosen_aligner = DEFAULT_ALIGNER
+        duration = await validate_audio_duration(tmp_path, deadline)
 
-        with _gpu_lock:
-            audio_for_whisper = tmp_path
-            if use_vocal_sep:
-                try:
-                    vocals_16k, _ = separate_stems_demucs(raw, tmp_path)
-                    audio_for_whisper = vocals_16k
-                    if duration <= 0:
-                        duration = get_audio_duration(vocals_16k)
-                except Exception as exc:
-                    print(f"[demucs] Separation failed ({exc}), falling back to raw audio", flush=True)
-
-            whisper_model, used_model = load_whisper(model)
-
-            if use_align:
-                t_aln = time.time()
-                lrc, matched_lines, low_conf = align_lines_acoustic(
-                    whisper_model,
-                    audio_for_whisper,
-                    cleaned_lines,
-                    lang or "vi",
-                    duration,
-                )
-                total_lines = len(cleaned_lines)
-                print(
-                    f"[lrc-worker] Forced align done in {time.time() - t_aln:.2f}s | "
-                    f"high_conf={matched_lines}/{total_lines} | model={used_model}",
-                    flush=True,
-                )
-                return {
-                    "lrcLyrics": lrc,
-                    "plainLyrics": "\n".join(cleaned_lines),
-                    "language": lang or "vi",
-                    "duration": round(duration),
-                    "mode": "align",
-                    "model": used_model,
-                    "segments": total_lines,
-                    "matchedLines": matched_lines,
-                    "totalLines": total_lines,
-                    "matchRate": round((matched_lines / max(1, total_lines)) * 100),
-                    "lowConfidenceIndices": low_conf,
-                }
-
-            # Không có plainLyrics → AI tự nghe trên stem vocals sạch + Silero VAD
-            t_tr = time.time()
-            result = whisper_model.transcribe(
-                audio_for_whisper,
-                language=lang,
-                vad=True,
-                vad_threshold=0.35,
-                suppress_silence=True,
-                suppress_word_ts=True,
-                regroup=True,
-                condition_on_previous_text=False,
-                no_speech_threshold=0.75,
-                compression_ratio_threshold=2.4,
-                beam_size=5,
-                verbose=False,
-            )
-            detected_lang = str(getattr(result, "language", lang or "vi") or "vi")
-            lrc_lines: list[str] = []
-            plain_lines: list[str] = []
-            for seg in result.segments or []:
-                text = (seg.text or "").strip()
-                if not text:
-                    continue
-                t_start = float(seg.words[0].start) if seg.words else float(seg.start)
-                lrc_lines.append(f"{format_lrc_time(t_start)} {text}")
-                plain_lines.append(text)
-            print(
-                f"[lrc-worker] Transcribe done in {time.time() - t_tr:.2f}s | "
-                f"segments={len(lrc_lines)} | model={used_model}",
-                flush=True,
-            )
-            return {
-                "lrcLyrics": "\n".join(lrc_lines),
-                "plainLyrics": "\n".join(plain_lines),
-                "language": detected_lang,
-                "duration": round(duration),
-                "mode": "transcribe",
-                "model": used_model,
-                "segments": len(lrc_lines),
-                "matchedLines": len(lrc_lines),
-                "totalLines": len(lrc_lines),
-                "matchRate": 100 if lrc_lines else 0,
-                "lowConfidenceIndices": [],
-            }
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Lỗi xử lý AI Whisper/Demucs: {exc}") from exc
+        return await _gpu_worker.run_job(
+            {
+                "kind": "transcribe",
+                "tmp_path": tmp_path,
+                "digest": digest,
+                "cleaned_lines": cleaned_lines,
+                "lang": lang,
+                "model": model,
+                "aligner": chosen_aligner,
+                "use_vocal_sep": use_vocal_sep,
+                "duration": duration,
+            },
+            deadline,
+            request,
+        )
     finally:
         if os.path.exists(tmp_path):
             try:
@@ -577,23 +1237,21 @@ def transcribe(
                 pass
 
 
-@app.post("/waveform")
-def waveform(
+@fastapi_app.post("/waveform")
+async def waveform(
+    request: Request,
     audio: UploadFile = File(...),
     bars: int = Form(96),
 ) -> dict[str, Any]:
-    """Trích xuất mảng biên độ sóng âm thật (peaks 0..100) bằng FFmpeg (chạy ~0.2s)."""
-    raw = audio.file.read()
-    if not raw:
-        raise HTTPException(status_code=400, detail="File âm thanh trống")
-
-    bar_count = max(24, min(200, int(bars or 96)))
-    suffix = safe_audio_suffix(audio.filename)
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(raw)
-        tmp_path = tmp.name
+    """Trích xuất mảng biên độ sóng âm thật (peaks 0..100) bằng FFmpeg với giới hạn thời lượng & deadline."""
+    timeout_sec = resolve_job_timeout(request, JOB_TIMEOUT_WAVEFORM_SEC)
+    deadline = time.monotonic() + timeout_sec
+    tmp_path, _, _ = await stream_upload_to_tempfile(audio, MAX_AUDIO_BYTES)
 
     try:
+        await validate_audio_duration(tmp_path, deadline)
+        bar_count = max(24, min(200, int(bars or 96)))
+
         cmd = [
             "ffmpeg",
             "-hide_banner",
@@ -603,6 +1261,8 @@ def waveform(
             "file,pipe",
             "-i",
             tmp_path,
+            "-t",
+            str(int(MAX_AUDIO_DURATION_SEC)),
             "-ac",
             "1",
             "-ar",
@@ -611,12 +1271,35 @@ def waveform(
             "s16le",
             "pipe:1",
         ]
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
-        if proc.returncode != 0 or not proc.stdout:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        comm_task = asyncio.create_task(proc.communicate())
+        try:
+            while not comm_task.done():
+                if await request.is_disconnected():
+                    proc.kill()
+                    await comm_task
+                    raise HTTPException(status_code=499, detail="Yêu cầu đã bị phía gọi hủy")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    await comm_task
+                    raise HTTPException(status_code=504, detail="Trích xuất waveform vượt quá thời hạn cho phép")
+                await asyncio.wait({comm_task}, timeout=min(0.25, remaining))
+            stdout, _ = comm_task.result()
+        finally:
+            if not comm_task.done():
+                proc.kill()
+                comm_task.cancel()
+
+        if proc.returncode != 0 or not stdout:
             raise HTTPException(status_code=500, detail="FFmpeg không giải mã được file âm thanh")
 
         samples = array.array("h")
-        pcm_bytes = proc.stdout[: len(proc.stdout) - (len(proc.stdout) % 2)]
+        pcm_bytes = stdout[: len(stdout) - (len(stdout) % 2)]
         samples.frombytes(pcm_bytes)
         total = len(samples)
         if total == 0:
@@ -650,84 +1333,28 @@ def waveform(
                 pass
 
 
-@app.post("/karaoke")
-def karaoke(audio: UploadFile = File(...)) -> Response:
-    """
-    Tạo bản Beat Karaoke chuẩn studio:
-      - Ưu tiên dùng Meta AI Demucs (`htdemucs` `no_vocals`) chạy trên RTX 3050 GPU → tách sạch giọng hát giữ nguyên nhạc cụ & bass!
-      - Fallback FFmpeg stereo vocal removal nếu Demucs lỗi.
-    """
-    raw = audio.file.read()
-    if not raw:
-        raise HTTPException(status_code=400, detail="File âm thanh trống")
-
-    suffix = safe_audio_suffix(audio.filename)
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(raw)
-        tmp_path = tmp.name
+@fastapi_app.post("/karaoke")
+async def karaoke(request: Request, audio: UploadFile = File(...)) -> Response:
+    """Tạo bản Beat Karaoke chuẩn studio trong tiến trình con có kiểm soát bộ nhớ và deadline."""
+    timeout_sec = resolve_job_timeout(request, JOB_TIMEOUT_KARAOKE_SEC)
+    deadline = time.monotonic() + timeout_sec
+    tmp_path, digest, _ = await stream_upload_to_tempfile(audio, MAX_AUDIO_BYTES)
 
     out_fd, out_path = tempfile.mkstemp(suffix=".mp3")
     os.close(out_fd)
 
     try:
-        demucs_wav: str | None = None
-        with _gpu_lock:
-            try:
-                _, demucs_wav = separate_stems_demucs(raw, tmp_path)
-            except Exception as exc:
-                print(f"[karaoke] Demucs failed ({exc}), falling back to FFmpeg center-cancel", flush=True)
-
-        if demucs_wav and os.path.exists(demucs_wav):
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-protocol_whitelist",
-                "file,pipe",
-                "-i",
-                demucs_wav,
-                "-af",
-                "loudnorm=I=-14:TP=-1.5:LRA=11",
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                "192k",
-                out_path,
-            ]
-        else:
-            filter_complex = (
-                "[0:a]aformat=channel_layouts=stereo,asplit=2[bass_in][side_in];"
-                "[bass_in]lowpass=f=150,volume=0.85[bass];"
-                "[side_in]highpass=f=150,stereotools=mlev=0.04:slev=1.25[side];"
-                "[bass][side]amix=inputs=2:duration=longest:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[out]"
-            )
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-protocol_whitelist",
-                "file,pipe",
-                "-i",
-                tmp_path,
-                "-filter_complex",
-                filter_complex,
-                "-map",
-                "[out]",
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                "192k",
-                out_path,
-            ]
-
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
-        if proc.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) < 1024:
-            err_msg = proc.stderr.decode("utf-8", errors="ignore").strip()
-            raise HTTPException(status_code=500, detail=f"Tạo bản Karaoke thất bại: {err_msg or 'ffmpeg error'}")
+        await validate_audio_duration(tmp_path, deadline)
+        await _gpu_worker.run_job(
+            {
+                "kind": "karaoke",
+                "tmp_path": tmp_path,
+                "digest": digest,
+                "out_path": out_path,
+            },
+            deadline,
+            request,
+        )
 
         with open(out_path, "rb") as f:
             mp3_bytes = f.read()
@@ -739,3 +1366,7 @@ def karaoke(audio: UploadFile = File(...)) -> Response:
                     os.remove(p)
                 except OSError:
                     pass
+
+
+# Bọc ứng dụng FastAPI bằng AdmissionControlMiddleware (ASGI) để chặn sớm trước khi đọc multipart
+app = AdmissionControlMiddleware(fastapi_app)

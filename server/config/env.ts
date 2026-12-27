@@ -67,8 +67,10 @@ export const env = {
         accessKey: process.env.MINIO_ACCESS_KEY || DEFAULT_MINIO_ACCESS,
         secretKey: process.env.MINIO_SECRET_KEY || DEFAULT_MINIO_SECRET,
         bucket: minioBucket,
-        /** URL trình duyệt dùng để tải media. Có thể là tương đối (vd. "/media" khi đi qua nginx). */
+        /** URL trình duyệt dùng để tải media công khai (covers/avatars/branding). */
         publicUrl: trimSlash(process.env.MINIO_PUBLIC_URL || `${minioEndpoint}/${minioBucket}`),
+        /** Thời hạn hiệu lực của URL phát/tải bài hát có chữ ký (mặc định 15 phút). */
+        signedMediaTtlSec: toNumber(process.env.MEDIA_URL_TTL_SEC, 900),
     },
     upload: {
         maxImageBytes: toNumber(process.env.UPLOAD_MAX_IMAGE_MB, 5) * 1024 * 1024,

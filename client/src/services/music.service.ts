@@ -50,6 +50,10 @@ export const musicService = {
     albumDetail: (slugOrId: string) => api.get<AlbumDetailData>(`/albums/${encodeURIComponent(slugOrId)}`),
     charts: (period: 'week' | 'month' | 'all' = 'all') => api.get<ChartsData>('/charts', { period }),
     songDetail: (slugSong: string) => api.get<SongDetailData>(`/songs/${encodeURIComponent(slugSong)}`),
+    refreshStreamUrl: (idSong: string) =>
+        api.get<{ audio?: string; instrumentalAudio?: string; downloadUrl?: string; audioVersion?: number }>(
+            `/songs/${encodeURIComponent(idSong)}/stream-url`
+        ),
     relatedSongs: (idSong: string, limit = 6) => api.get<SongWithSinger[]>(`/songs/${idSong}/related`, { limit }),
     like: (idSong: string, type: LikeType) => api.patch<LikeData>(`/songs/${idSong}/like/${type}`),
     favorite: (idSong: string, type: FavoriteType) =>
@@ -96,7 +100,10 @@ export const musicService = {
 
 export const authService = {
     config: () => api.get<AuthConfigDTO>('/auth/config'),
-    googleLogin: (idToken: string) => api.post<UserDTO>('/auth/google', { idToken }),
+    googleLogin: (idToken: string, password?: string) =>
+        api.post<UserDTO>('/auth/google', password ? { idToken, password } : { idToken }),
+    linkGoogle: (idToken: string, currentPassword: string) =>
+        api.post<UserDTO>('/auth/google/link', { idToken, currentPassword }),
     sessions: () => api.get<UserSessionDTO[]>('/auth/sessions'),
     revokeSession: (id: string) => api.delete<null>(`/auth/sessions/${id}`),
     revokeOtherSessions: () => api.delete<{ revokedCount: number }>('/auth/sessions'),

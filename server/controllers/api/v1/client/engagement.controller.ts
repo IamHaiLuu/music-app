@@ -54,7 +54,7 @@ export const personalStats = async (req: Request, res: Response) => {
     const songIds = validObjectIds([...songCountMap.keys()]);
     const songs = songIds.length
         ? await Song.find({ _id: { $in: songIds }, status: 'active', deleted: false }).select(
-              'title slug avatar singerId singerIds topicId duration like listen audio lrcLyrics instrumentalAudio waveformPeaks'
+              'title slug avatar singerId singerIds topicId duration like listen allowDownload audio audioKey audioVersion lrcLyrics instrumentalAudio instrumentalKey waveformPeaks'
           )
         : [];
     const enrichedSongs = await attachSingers(songs);
@@ -161,7 +161,9 @@ export const recommendations = async (req: Request, res: Response) => {
 
     if (!userId) {
         const popular = await Song.find({ status: 'active', deleted: false })
-            .select('avatar title slug singerId singerIds topicId albumId duration like listen audio lrcLyrics instrumentalAudio waveformPeaks')
+            .select(
+                'avatar title slug singerId singerIds topicId albumId duration like listen allowDownload audio audioKey audioVersion lrcLyrics instrumentalAudio instrumentalKey waveformPeaks'
+            )
             .sort({ listen: -1, like: -1 })
             .limit(8);
         ok(res, {
@@ -198,7 +200,8 @@ export const recommendations = async (req: Request, res: Response) => {
     if (preferredTopicIds.length) or.push({ topicId: { $in: preferredTopicIds } }, { topicIds: { $in: preferredTopicIds } });
 
     const seenSet = new Set(interactedIds);
-    const SELECT = 'avatar title slug singerId singerIds topicId albumId duration like listen audio lrcLyrics instrumentalAudio waveformPeaks';
+    const SELECT =
+        'avatar title slug singerId singerIds topicId albumId duration like listen allowDownload audio audioKey audioVersion lrcLyrics instrumentalAudio instrumentalKey waveformPeaks';
     let picked = or.length
         ? await Song.find({
               status: 'active',

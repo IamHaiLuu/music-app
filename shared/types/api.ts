@@ -86,6 +86,8 @@ export interface SongDTO extends BaseDoc {
     allowDownload?: boolean;
     audio?: string;
     audioKey?: string;
+    audioVersion?: number;
+    downloadUrl?: string;
     waveformPeaks?: number[];
     instrumentalAudio?: string;
     instrumentalKey?: string;
@@ -128,6 +130,7 @@ export interface UserDTO extends BaseDoc {
     avatarKey?: string;
     status: RecordStatus | string;
     emailVerified?: boolean;
+    googleLinked?: boolean;
 }
 
 export interface RoleDTO extends BaseDoc {
@@ -308,6 +311,20 @@ export interface LrcLookupResult {
 }
 
 export type LrcSource = 'embedded' | 'lrclib' | 'lrclib+ai-align' | 'ai-align' | 'ai-transcribe';
+export type LrcAlignerType = 'ctc' | 'whisper';
+export type LrcLineStatus = 'aligned' | 'ambiguous' | 'missing' | 'transcribed';
+
+export interface LrcLineReport {
+    lineId: number;
+    text: string;
+    startSec: number | null;
+    confidence: number;
+    status: LrcLineStatus;
+    reason?: string | null;
+    firstClearSyllable?: number | null;
+    syllableCount?: number;
+    clearSyllableCount?: number;
+}
 
 export interface LrcGenerateResult {
     lrcLyrics: string;
@@ -317,12 +334,24 @@ export interface LrcGenerateResult {
     mode: 'transcribe' | 'align';
     segments: number;
     model?: string;
+    aligner?: string;
     matchedLines?: number;
+    alignedLines?: number;
+    ambiguousLines?: number;
+    missingLines?: number;
+    needsReviewCount?: number;
+    needsReviewRate?: number;
+    avgConfidence?: number;
     totalLines?: number;
-    matchRate?: number;
+    /** Phần trăm dòng đạt độ tin cậy cao ở chế độ căn lời; null khi tự chép lời hoặc nguồn ngoài chưa đối chiếu âm học. */
+    matchRate?: number | null;
     lowConfidenceIndices?: number[];
+    reviewIndices?: number[];
+    missingIndices?: number[];
+    lines?: LrcLineReport[];
     source?: LrcSource;
     steps?: string[];
+    audioVersion?: number;
 }
 
 export interface LrcWorkerStatus {
@@ -330,6 +359,8 @@ export interface LrcWorkerStatus {
     model?: string;
     defaultModel?: string;
     availableModels?: string[];
+    aligner?: string;
+    availableAligners?: string[];
     device?: string;
     loaded?: boolean;
 }
@@ -426,6 +457,14 @@ export interface PartyChatMessage {
     text: string;
     sentAt: number;
     system?: boolean;
+}
+
+export interface PartyPlaybackSync {
+    code: string;
+    currentIndex: number;
+    isPlaying: boolean;
+    position: number;
+    updatedAt: number;
 }
 
 export interface PartyRoomState {
